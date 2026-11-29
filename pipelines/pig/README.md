@@ -1,106 +1,105 @@
 # Pig pipeline
 
-This adapter uses the shared input order, record numbering and output contract.
-Pig parses and aggregates one batch at a time on Hadoop MapReduce, then
-recomputes all three queries across the valid records saved by every batch.
-The Python adapter stages the raw records, starts Pig and packages the results.
+The Pig adapter shares the controller's input order, record numbering, batch
+boundaries, parser rules, JSONL output contract, validation, runtime measurement,
+and PostgreSQL reporting tables. It stages one batch at a time, parses and
+aggregates each batch in Pig on Hadoop MapReduce, then reads the valid parsed
+batch data to calculate the three whole-run queries. The helper UDF preserves
+the shared parser's record framing and malformed-record behavior.
 
-## Mac setup
+## This Mac's runtime
 
-Use the existing Hadoop 3.4.3 and Java 11 described in the environment report.
-Unpack the [Pig 0.18.0 Hadoop 3 binary](https://archive.apache.org/dist/pig/pig-0.18.0/)
-(`pig-0.18.0.tar.gz`) into your software directory. Run the following from the
-repository root. Change the installation paths if your checkout uses different
-locations.
+The configured local installations are Java 11, Hadoop 3.4.3, and Pig 0.18.0
+(Hadoop 3 build). From the project root, activate the project's Python
+environment and export the same locations used by the working MapReduce setup:
 
 ```bash
-export JAVA_HOME=/opt/homebrew/opt/openjdk@11/libexec/openjdk.jdk/Contents/Home
-export HADOOP_HOME="$HOME/software/hadoop-3.4.3"
-export HADOOP_CONF_DIR="$HADOOP_HOME/etc/hadoop"
-export PIG_HOME="$HOME/software/pig-0.18.0"
-export PATH="$JAVA_HOME/bin:$HADOOP_HOME/bin:$HADOOP_HOME/sbin:$PIG_HOME/bin:$PATH"
-
-/opt/homebrew/opt/python@3.11/bin/python3.11 -m venv .venv
+cd /Users/shashank/IIITB/sem5/NoSQL/Final_Project
 source .venv/bin/activate
-python -m pip install -r requirements.txt
+export JAVA_HOME=/opt/homebrew/Cellar/openjdk@11/11.0.32.1/libexec/openjdk.jdk/Contents/Home
+export HADOOP_HOME=/Users/shashank/software/hadoop-3.4.3
+export HADOOP_CONF_DIR="$HADOOP_HOME/etc/hadoop"
+export PIG_HOME=/Users/shashank/software/pig-0.18.0
+export PATH="$JAVA_HOME/bin:$HADOOP_HOME/bin:$HADOOP_HOME/sbin:$PIG_HOME/bin:$PATH"
 
 python -m pipelines.pig.adapter --engine-info
 hdfs getconf -confKey fs.defaultFS
-hdfs dfs -ls /tmp
 yarn node -list
-bash pipelines/pig/build.sh
 ```
 
-The Mac's `fs.defaultFS` should report `hdfs://localhost:9000`, and
-`mapreduce.framework.name` in `mapred-site.xml` should be `yarn`. The Hadoop
-user must be able to create its own directory under HDFS `/tmp`. If the
-existing cluster is stopped, start it with `start-dfs.sh` and `start-yarn.sh`
-using the configured installation. Use the existing NameNode data directory.
-
-## Fixtures
-
-Run one small fixture first and confirm that the Pig application completes in
-YARN. Then run all five fixture groups.
+Use the existing HDFS NameNode data directory. If the daemons are stopped,
+start HDFS and YARN (the MapReduce job-history server is needed for this local
+setup):
 
 ```bash
-python -m controller.fixture_runner --pipeline Pig --fixture query
-python -m controller.fixture_runner --pipeline Pig
+start-dfs.sh
+start-yarn.sh
+mapred --daemon start historyserver
+yarn node -list
 ```
 
-For troubleshooting, run the adapter into a new directory so its logs survive.
-Use `--debug-parsed` for small fixtures. A failing run prints its HDFS work path
-and leaves the engine log in `OUTPUT_DIR/_work/engine.log`. After inspecting a
-failed run, remove its specific HDFS work directory to reclaim space.
+Continue only when `yarn node -list` shows at least one `RUNNING` NodeManager.
+If it shows no node, inspect `yarn node -list -all` and
+`yarn node -status NODE_ID`. A node marked `UNHEALTHY` due to local/log disk
+usage needs free disk space before restarting YARN. The Pig adapter now checks
+for a schedulable YARN node first and exits with a clear message instead of
+submitting jobs that wait in the queue.
+
+Pig uses JSONStorage from its installed runtime. The adapter explicitly
+registers the matching Jackson and commons-collections jars so YARN task
+containers can load JsonStorage and the helper UDF.
+
+## Run Pig from the project menu
+
+The project menu order is MapReduce, Pig, Hive, MongoDB. Ensure PostgreSQL is
+running and `.env` has valid connection settings for the existing project
+database, then run:
 
 ```bash
-python -m pipelines.pig.adapter --input tests/fixtures/parsing/input/cases.log \
-  --batch-size 10 --output-dir data/work/pig-parsing --debug-parsed
+python3 controller/main.py
 ```
 
-## PostgreSQL run and report
-
-Start the existing PostgreSQL 16 service if needed. Set the connection variables
-from `.env.example` in your shell or in a local `.env`, using the credentials
-for the existing project database. The following `psql` command uses your
-shell's PostgreSQL settings.
-
-```bash
-psql -v ON_ERROR_STOP=1 -d nosql_final_project -f database/schema.sql
-```
-
-The shared controller runs Pig like every other pipeline. It verifies the
-inputs (untimed), runs the adapter, validates the output and loads PostgreSQL.
-For a small database run:
-
-```bash
-python3 controller/main.py --pipeline pig --batch-size 3   --input tests/fixtures/query/input/query.log
-```
-
-For the full dataset, place the uncompressed files at the paths in the shared
-config and run Pig with the configured defaults. Keep enough disk space for one
-staged batch and Hadoop's parsed data and temporary files. Successful adapter
-runs clean up their HDFS workspace.
+Choose `2` for Pig, then choose a batch size. The controller times the complete
+run, validates the shared output files, and stores a successful run in
+PostgreSQL. A repeatable command-line run uses the same controller path:
 
 ```bash
 python3 controller/main.py --pipeline pig --batch-size 1000000
 ```
 
-The elapsed time starts just before the adapter is launched and includes
-staging, HDFS transfers, Pig execution, validation and the PostgreSQL results
-commit. Input hashing and report reads are outside that interval. The adapter
-also writes `phase_timings.jsonl` (staging, pig, collect). The controller
-prints a summary of the stored run.
-
-Execution mode follows the shared `pipelines.hadoop_execution_mode` setting
-(`HADOOP_EXECUTION_MODE` overrides it): `yarn` runs `pig -x mapreduce` with HDFS,
-`local` runs `pig -x local` on the local file system.
+To exercise the controller without PostgreSQL, use a small fixture and
+`--no-db`:
 
 ```bash
-python3 controller/main.py --report RUN_UUID
-python3 controller/main.py --recover RUN_UUID
+python3 controller/main.py --no-db \
+  --input tests/fixtures/query/input/query.log \
+  --output-dir data/work/pig-controller-query
 ```
 
-Use recovery only for a run left pending by an interrupted controller. It
-checks the run's PostgreSQL session lock before touching it and uses the exact
-elapsed time from the local completion record when available. Keep the matching
-`results/RUN_UUID` (or `$NOSQL_RUNS_DIR/RUN_UUID`) directory until recovery or publication completes.
+This still opens the interactive menu: choose `2` for Pig, then choose `4`
+and enter `3` for the fixture batch size. For the complete dataset and
+PostgreSQL storage, use the plain `python3 controller/main.py` command above.
+
+## Fixture and troubleshooting
+
+Build the Java helper before the first run. The query fixture is a small
+end-to-end check of Pig, HDFS/YARN, output packaging, and contract validation:
+
+```bash
+bash pipelines/pig/build.sh
+python -m controller.fixture_runner --pipeline Pig --fixture query
+```
+
+For a direct adapter run with parser diagnostics, use a fresh output directory:
+
+```bash
+python -m pipelines.pig.adapter \
+  --input tests/fixtures/query/input/query.log \
+  --batch-size 3 \
+  --output-dir data/work/pig-query-debug \
+  --debug-parsed
+```
+
+On failure, the adapter prints its local engine log and HDFS workspace. Inspect
+those paths before removing the specific failed `/tmp/nosql-pig-*` directory.
+Successful runs remove their HDFS workspace automatically.

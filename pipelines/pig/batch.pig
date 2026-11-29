@@ -4,6 +4,9 @@ SET pig.auto.local.enabled false;
 SET pig.temp.dir '$ROOT/tmp';
 SET mapreduce.output.fileoutputformat.compress false;
 REGISTER 'pig-helpers.jar';
+REGISTER '$JACKSON_CORE_JAR';
+REGISTER '$JACKSON_MAPPER_JAR';
+REGISTER '$COMMONS_COLLECTIONS_JAR';
 DEFINE parse_line nosql.pig.ParseLine();
 
 framed = LOAD '$INPUT' USING nosql.pig.LfTextLoader() AS (line:chararray);

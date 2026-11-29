@@ -57,11 +57,67 @@ def engine_info():
     return versions
 
 
+def require_healthy_yarn():
+    """Fail before launching Pig if the local YARN cluster cannot schedule work."""
+    yarn = executable("HADOOP_HOME", "yarn")
+    try:
+        result = subprocess.run(
+            [yarn, "node", "-list"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            check=False, encoding="utf-8", errors="replace", timeout=20,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError("Timed out contacting YARN ResourceManager. Start/restart YARN and retry.") from error
+    output = result.stdout.strip()
+    if result.returncode != 0:
+        raise RuntimeError(
+            "Cannot contact the YARN ResourceManager. Start YARN with "
+            "`start-yarn.sh` and confirm `yarn node -list` shows a RUNNING node.\n" + output[-1200:]
+        )
+    # YARN's default node listing includes schedulable RUNNING nodes only;
+    # unhealthy NodeManagers are absent, which previously left Pig jobs queued.
+    if "Total Nodes:0" in output or not any(
+        line.split() and "RUNNING" in line.split()
+        for line in output.splitlines()
+    ):
+        raise RuntimeError(
+            "YARN has no RUNNING NodeManager, so Pig jobs would remain queued. "
+            "Check `yarn node -list -all` and the YARN health report. If it says "
+            "local/log directories exceed the disk threshold, free disk space, then restart YARN.\n"
+            + output[-1200:]
+        )
+
+
 class PigJob:
     def __init__(self, work, debug):
         self.work = work
         self.hdfs = executable("HADOOP_HOME", "hdfs")
         self.pig = executable("PIG_HOME", "pig")
+        pig_home = Path(os.environ.get("PIG_HOME", Path(self.pig).resolve().parent.parent))
+        self.jackson_core = (pig_home.expanduser().resolve() / "lib" / "jackson-core-asl-1.9.13.jar")
+        self.jackson_mapper = (pig_home.expanduser().resolve() / "lib" / "jackson-mapper-asl-1.9.13.jar")
+        self.commons_collections = (
+            pig_home.expanduser().resolve() / "lib" / "hadoop3-runtime" / "commons-collections-3.2.2.jar"
+        )
+        if not self.jackson_core.is_file():
+            raise ValueError(
+                "Missing Pig dependency jackson-core-asl-1.9.13.jar. "
+                "Check that PIG_HOME points to the Pig 0.18.0 installation."
+            )
+        if not self.jackson_mapper.is_file():
+            raise ValueError(
+                "Missing Pig dependency jackson-mapper-asl-1.9.13.jar. "
+                "Check that PIG_HOME points to the Pig 0.18.0 installation."
+            )
+        if not self.commons_collections.is_file():
+            raise ValueError(
+                "Missing Pig dependency commons-collections-3.2.2.jar. "
+                "Check that PIG_HOME points to the Pig 0.18.0 Hadoop 3 installation."
+            )
+        # Pig 0.18 already loads this jar in the client JVM and can omit that
+        # same URI from a job's distributed classpath. Give the job copy a
+        # unique name so REGISTER ships it to YARN task and commit processes.
+        self.jackson_core_for_job = work / "nosql-jackson-core-asl-1.9.13.jar"
+        shutil.copyfile(self.jackson_core, self.jackson_core_for_job)
         self.root = f"/tmp/nosql-pig-{uuid4().hex}"
         self.log = work / "engine.log"
         local = hadoop_execution_mode() == "local"
@@ -98,7 +154,15 @@ class PigJob:
         self.command(self.hdfs, "dfs", *self.fs, *args)
 
     def run(self, script, result, **parameters):
-        options = {"ROOT": self.root, "RESULT": result, "TOP_N": TOP_N, **parameters}
+        options = {
+            "ROOT": self.root,
+            "RESULT": result,
+            "TOP_N": TOP_N,
+            "JACKSON_CORE_JAR": self.jackson_core_for_job,
+            "JACKSON_MAPPER_JAR": self.jackson_mapper,
+            "COMMONS_COLLECTIONS_JAR": self.commons_collections,
+            **parameters,
+        }
         args = ["-x", self.exec_type, "-logfile", "pig.log"]
         for key, value in options.items():
             args.extend(("-param", f"{key}={value}"))
@@ -196,6 +260,8 @@ def run_adapter(inputs, batch_size, output, debug):
     for path in inputs:
         if any(char in path.name for char in "\t\r\n"):
             raise ValueError(f"Input basename cannot contain a tab or line break: {path.name!r}")
+    if hadoop_execution_mode() == "yarn":
+        require_healthy_yarn()
     output.mkdir(parents=True, exist_ok=True)
     if any(output.iterdir()):
         raise ValueError(f"Output directory must be empty: {output}")

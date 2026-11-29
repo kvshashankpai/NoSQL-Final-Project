@@ -3,6 +3,9 @@ SET opt.fetch false;
 SET pig.auto.local.enabled false;
 SET pig.temp.dir '$ROOT/tmp';
 SET mapreduce.output.fileoutputformat.compress false;
+REGISTER '$JACKSON_CORE_JAR';
+REGISTER '$JACKSON_MAPPER_JAR';
+REGISTER '$COMMONS_COLLECTIONS_JAR';
 
 saved = LOAD '$PARSED/*/part*' USING BinStorage() AS (
     host:chararray, log_date:chararray, log_hour:int, resource_path:chararray,
