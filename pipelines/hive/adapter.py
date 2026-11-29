@@ -27,6 +27,7 @@ from controller.outputs import REQUIRED_FILES, SAMPLE_LIMIT, TOP_N  # noqa: E402
 from etl_common.config import (  # noqa: E402
     default_batch_size,
     default_input_files,
+    hadoop_execution_mode,
     load_dotenv,
     repo_path,
 )
@@ -84,25 +85,29 @@ def _tool_env(extra_conf_dir=None):
     return env
 
 
-def _detect_execution_mode(env):
-    requested = (
-        os.environ.get("HIVE_EXECUTION_MODE")
-        or os.environ.get("HADOOP_EXECUTION_MODE")
-        or "auto"
-    ).strip().lower()
-    if requested not in ("auto", "local", "yarn", "hdfs"):
-        raise ValueError(
-            f"Unsupported HIVE_EXECUTION_MODE {requested!r}; expected auto, local, or yarn"
-        )
-    if requested == "local":
-        return "local", "file:///"
+def _requested_mode():
+    """The shared Hadoop execution mode (config or HADOOP_EXECUTION_MODE).
 
+    HIVE_EXECUTION_MODE overrides it for Hive alone; "hdfs" is accepted as a
+    synonym for "yarn". Benchmarks should leave it unset so that Pig,
+    MapReduce and Hive run in the same mode.
+    """
+    override = os.environ.get("HIVE_EXECUTION_MODE")
+    mode = (override or hadoop_execution_mode()).strip().lower()
+    if mode == "hdfs":
+        mode = "yarn"
+    if mode not in ("local", "yarn"):
+        raise ValueError(f"Unsupported Hive execution mode {mode!r}; expected local or yarn")
+    return mode
+
+
+def _detect_execution_mode(env):
+    """Return (mode, fs.defaultFS) for the requested mode, failing if yarn is unavailable."""
+    if _requested_mode() == "local":
+        return "local", "file:///"
     hdfs = shutil.which("hdfs", path=env.get("PATH"))
     if hdfs is None:
-        if requested in ("yarn", "hdfs"):
-            raise ValueError("hdfs command not found for yarn/hdfs execution mode")
-        return "local", "file:///"
-
+        raise ValueError("yarn execution mode needs the hdfs command on PATH")
     proc = subprocess.run(
         [hdfs, "getconf", "-confKey", "fs.defaultFS"],
         env=env,
@@ -111,23 +116,13 @@ def _detect_execution_mode(env):
         encoding="utf-8",
         errors="replace",
     )
-    default_fs = proc.stdout.strip() if proc.returncode == 0 else "file:///"
-    if default_fs.startswith("hdfs://"):
-        if requested in ("yarn", "hdfs"):
-            return "yarn", default_fs
-        probe = subprocess.run(
-            [hdfs, "dfs", "-test", "-d", "/tmp"],
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        if probe.returncode == 0:
-            return "yarn", default_fs
-    elif requested in ("yarn", "hdfs"):
+    default_fs = proc.stdout.strip() if proc.returncode == 0 else ""
+    if not default_fs.startswith("hdfs://"):
         raise ValueError(
-            f"Requested yarn/hdfs execution mode, but fs.defaultFS is {default_fs!r}"
+            f"yarn execution mode needs fs.defaultFS on HDFS, but it is {default_fs or 'unset'!r}; "
+            "start HDFS and YARN or set HADOOP_EXECUTION_MODE=local"
         )
-    return "local", "file:///"
+    return "yarn", default_fs
 
 
 def engine_info():

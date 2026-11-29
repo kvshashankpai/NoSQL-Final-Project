@@ -58,7 +58,7 @@ HADOOP_MODES = ("yarn", "local")
 
 
 def hadoop_execution_mode(config=None):
-    """Execution mode shared by the Hadoop-based adapters (Pig and MapReduce).
+    """Execution mode shared by the Hadoop-based adapters (Pig, MapReduce and Hive).
 
     HADOOP_EXECUTION_MODE in the environment or .env overrides the config, so a
     benchmark can switch both engines together. Compare runtimes only between

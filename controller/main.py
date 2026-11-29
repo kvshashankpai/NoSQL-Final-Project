@@ -1,25 +1,58 @@
-"""Command-line orchestration for one selected analytics pipeline."""
+"""Run one NASA log analytics pipeline and load its results into PostgreSQL.
+
+    python3 controller/main.py                                   # interactive menu
+    python3 controller/main.py --pipeline mapreduce --batch-size 1000000
+    python3 controller/main.py --pipeline hive --input A --input B --no-db
+    python3 controller/main.py --list                            # stored runs
+    python3 controller/main.py --report RUN_ID [--full]          # one stored run
+    python3 controller/main.py --recover RUN_ID                  # resolve a run left RUNNING
+
+Timing follows the brief: the timer starts before the adapter is launched and
+stops after the result transaction commits. Input verification (SHA-256) and
+the adapter's --engine-info check happen before the timer starts.
+--no-db runs the adapter and validates its output without PostgreSQL; it is
+for development only, because its runtime excludes the database load.
+"""
+
 import argparse
-import hashlib
 import json
+import math
 import os
+import platform
 import subprocess
 import sys
-import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from time import perf_counter
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from controller.adapters import StartError, canonical_name, launcher
-from controller.validation import validate_output
-from etl_common.config import REPO_ROOT, default_batch_size, default_input_files, load_config, load_dotenv
+from controller.adapters import StartError, canonical_name, launcher  # noqa: E402
+from controller.validation import validate_output  # noqa: E402
+from etl_common.config import (REPO_ROOT, default_batch_size, default_input_files,  # noqa: E402
+                               load_config, load_dotenv, repo_path)
+from scripts.verify_inputs import build_record, check_current, load_latest, write_record  # noqa: E402
 
 BATCH_CHOICES = (100_000, 500_000, 1_000_000)
+# Run outputs default to results/<run_id> (git-ignored). On WSL, point
+# NOSQL_RUNS_DIR at the Linux file system so /mnt/c I/O does not distort timings.
+RUNS = Path(os.environ.get("NOSQL_RUNS_DIR") or REPO_ROOT / "results")
+VERIFICATION = Path(os.environ.get("NOSQL_VERIFICATION_DIR") or REPO_ROOT / "verification")
+QUERY_TABLES = {
+    "daily_traffic.jsonl": ("q1_daily_traffic", ("log_date", "status_code", "request_count",
+                                                "total_bytes"), "log_date, status_code"),
+    "top_resources.jsonl": ("q2_top_resources", ("rank", "resource_path", "request_count",
+                                                "total_bytes", "distinct_host_count"), "rank"),
+    "hourly_errors.jsonl": ("q3_hourly_errors", ("log_date", "log_hour", "error_request_count",
+                                                "total_request_count", "error_rate",
+                                                "distinct_error_hosts"), "log_date, log_hour"),
+}
 
+
+# ---------------------------------------------------------------- input / menu
 
 def _interactive(config):
     configured = config["pipelines"]["adapters"]
@@ -28,15 +61,40 @@ def _interactive(config):
     adapters = [by_name[name.lower()] for name in preferred if name.lower() in by_name]
     print("=" * 40 + "\n       NASA LOG ANALYTICS PROJECT\n" + "=" * 40)
     print("\nSelect Pipeline:")
-    for i, item in enumerate(adapters, 1): print(f"{i}. {item['name']}")
+    for i, item in enumerate(adapters, 1):
+        print(f"{i}. {item['name']}")
     choice = int(input("\nYour choice: "))
-    if choice < 1 or choice > len(adapters): raise ValueError("Invalid pipeline choice")
+    if choice < 1 or choice > len(adapters):
+        raise ValueError("Invalid pipeline choice")
     pipeline = adapters[choice - 1]["name"]
     print("\nSelect Batch Size:\n1. 100,000\n2. 500,000\n3. 1,000,000\n4. Custom")
     size_choice = int(input("\nYour choice: "))
     batch = BATCH_CHOICES[size_choice - 1] if size_choice in (1, 2, 3) else int(input("Custom batch size: "))
     return pipeline, batch
 
+
+def verified_inputs(inputs, encoding):
+    """Reuse the latest verification record if it still matches; otherwise hash again (untimed)."""
+    verification = load_latest(VERIFICATION)
+    if verification is None or check_current(verification, inputs):
+        print("Verifying input files (SHA-256, not part of the timed run)...", flush=True)
+        verification = build_record(inputs, encoding)
+        write_record(verification, VERIFICATION)
+    return verification
+
+
+def engine_info(command):
+    result = subprocess.run(command + ["--engine-info"], cwd=REPO_ROOT, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
+    if result.returncode != 0:
+        raise RuntimeError(f"Engine check failed (--engine-info):\n{result.stderr.strip()[-2000:]}")
+    info = json.loads(result.stdout)
+    if not isinstance(info, dict):
+        raise ValueError("--engine-info must print a JSON object")
+    return info
+
+
+# ---------------------------------------------------------------- database
 
 def _db_connect():
     try:
@@ -47,138 +105,315 @@ def _db_connect():
         return psycopg.connect(
             host=os.getenv("PGHOST", "localhost"), port=os.getenv("PGPORT", "5432"),
             user=os.getenv("PGUSER", "etl"), password=os.getenv("PGPASSWORD", ""),
-            dbname=os.getenv("PGDATABASE", "nosql_final_project"),
+            dbname=os.getenv("PGDATABASE", "nosql_final_project"), autocommit=True,
         )
     except Exception as e:
         raise RuntimeError(f"Could not connect to PostgreSQL: {e}. Check .env and start the database.") from e
 
 
-def _rows(out, name):
-    p = out / name
-    if not p.exists(): return []
-    return [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines()]
+def acquire_run_lock(conn, run_id):
+    locked, = conn.execute("SELECT pg_try_advisory_lock(hashtextextended(%s, 0))",
+                           (str(run_id),)).fetchone()
+    if not locked:
+        raise ValueError(f"Run {run_id} is still owned by an active controller.")
 
 
-def _load_results(run_id, pipeline, started_at, out, totals, inputs):
-    """Persist all contract outputs in one result transaction."""
-    connection = _db_connect()
-    try:
-        with connection.transaction():
-            with connection.cursor() as cur:
-                cur.executemany("""INSERT INTO run_batches(run_id,batch_id,record_count,malformed_count) VALUES (%s,%s,%s,%s)""",
-                                [(run_id,r["batch_id"],r["record_count"],r["malformed_count"]) for r in _rows(out,"batches.jsonl")])
-                for fname in ("phase_timings.jsonl",):
-                    cur.executemany("INSERT INTO phase_timings(run_id,phase_name,duration_seconds) VALUES (%s,%s,%s)",
-                                    [(run_id,r["phase_name"],r["duration_seconds"]) for r in _rows(out,fname)])
-                cur.executemany("INSERT INTO malformed_samples(run_id,record_number,batch_id,source_file,reason,raw_line) VALUES (%s,%s,%s,%s,%s,%s)",
-                                [(run_id,r["record_number"],r["batch_id"],r["source_file"],r["reason"],r["raw_line"].replace("\x00",r"\u0000")) for r in _rows(out,"malformed_samples.jsonl")])
-                specs = {
-                    "daily_traffic.jsonl": ("q1_daily_traffic", ["log_date","status_code","request_count","total_bytes"]),
-                    "top_resources.jsonl": ("q2_top_resources", ["rank","resource_path","request_count","total_bytes","distinct_host_count"]),
-                    "hourly_errors.jsonl": ("q3_hourly_errors", ["log_date","log_hour","error_request_count","total_request_count","error_rate","distinct_error_hosts"]),
-                }
-                for fname,(table,fields) in specs.items():
-                    columns=["run_id","pipeline_name","batch_id","executed_at"]+fields
-                    sql=f"INSERT INTO {table} ({','.join(columns)}) VALUES ({','.join(['%s']*len(columns))})"
-                    values=[]
-                    for r in _rows(out,fname):
-                        vals=[run_id,pipeline,r["batch_id"],started_at]+[r[f] for f in fields]
-                        if fname == "hourly_errors.jsonl": vals[-2]=str(vals[-2])
-                        values.append(tuple(vals))
-                    cur.executemany(sql,values)
-                cur.execute("UPDATE runs SET total_records=%s,total_batches=%s,malformed_count=%s,average_batch_size=%s,results_committed_at=now() WHERE run_id=%s",
-                            (totals["total_records"],totals["total_batches"],totals["malformed_count"],totals["average_batch_size"],run_id))
-        return connection
-    except Exception:
-        connection.close()
-        raise
+def insert_rows(conn, table, columns, values):
+    # Identifiers come only from literals and QUERY_TABLES.
+    with conn.cursor() as cursor:
+        cursor.executemany(f"INSERT INTO public.{table} ({', '.join(columns)}) "
+                           f"VALUES ({', '.join(['%s'] * len(columns))})", values)
 
 
-def execute(pipeline, batch_size, inputs=None, output_dir=None, no_db=False, debug_parsed=False):
-    pipeline = canonical_name(pipeline)
-    inputs = [Path(p).resolve() for p in (inputs or default_input_files())]
-    if batch_size <= 0: raise ValueError("Batch size must be a positive integer")
-    for path in inputs:
-        if not path.is_file(): raise FileNotFoundError(f"Input file not found: {path}")
-    run_id = str(uuid.uuid4())
-    out = Path(output_dir).resolve() if output_dir else REPO_ROOT / "results" / run_id
-    out.parent.mkdir(parents=True, exist_ok=True)
-    if out.exists(): raise FileExistsError(f"Run output already exists: {out}")
-    # Resolve the launcher before creating a RUNNING database row. This keeps
-    # the menu usable while a pipeline is still under development.
-    cmd = launcher(pipeline) + ["--batch-size",str(batch_size),"--output-dir",str(out)]
-    for p in inputs: cmd += ["--input",str(p)]
-    if debug_parsed: cmd.append("--debug-parsed")
-    started = datetime.now(timezone.utc)
-    db = None
-    if not no_db:
-        db = _db_connect()
-        files = [{"path":str(p),"size_bytes":p.stat().st_size,"sha256":hashlib.sha256(p.read_bytes()).hexdigest()} for p in inputs]
-        with db.transaction():
-            with db.cursor() as cur:
-                cur.execute("INSERT INTO runs(run_id,pipeline_name,batch_size,status,started_at,input_files) VALUES (%s,%s,%s,'RUNNING',%s,%s::jsonb)",
-                            (run_id,pipeline,batch_size,started,json.dumps(files)))
-        db.close(); db=None
-    print(f"Starting {pipeline}...\nRun ID: {run_id}\nOutput: {out}")
-    t0=time.perf_counter()
-    try:
-        proc=subprocess.run(cmd,cwd=REPO_ROOT,text=True)
-        if proc.returncode: raise RuntimeError(f"Adapter exited with status {proc.returncode}")
-        check=validate_output(out,batch_size,require_parsed=debug_parsed)
-        if not check.ok: raise RuntimeError("Output validation failed:\n"+"\n".join(check.errors[:30]))
-        if not no_db:
-            db=_load_results(run_id,pipeline,started,out,check.totals,inputs)
-            elapsed=time.perf_counter()-t0
-            db.close(); db=None
-            db=_db_connect()
-            with db.transaction():
-                with db.cursor() as cur:
-                    cur.execute("UPDATE runs SET elapsed_seconds=%s,completed_at=now(),status='COMPLETED' WHERE run_id=%s",(elapsed,run_id))
-            db.close(); db=None
+def store_results(conn, run_id, pipeline, started_at, result):
+    """All result rows and the run totals in one transaction."""
+    data = result.data
+    with conn.transaction():
+        insert_rows(conn, "run_batches", ("run_id", "batch_id", "record_count", "malformed_count"),
+                    [(run_id, r["batch_id"], r["record_count"], r["malformed_count"])
+                     for r in data["batches.jsonl"]])
+        insert_rows(conn, "malformed_samples",
+                    ("run_id", "record_number", "batch_id", "source_file", "reason", "raw_line"),
+                    [(run_id, r["record_number"], r["batch_id"], r["source_file"], r["reason"],
+                      r["raw_line"].replace("\0", r"\u0000")) for r in data["malformed_samples.jsonl"]])
+        insert_rows(conn, "phase_timings", ("run_id", "phase_name", "duration_seconds"),
+                    [(run_id, r["phase_name"], r["duration_seconds"])
+                     for r in data.get("phase_timings.jsonl", ())])
+        for name, (table, fields, _) in QUERY_TABLES.items():
+            insert_rows(conn, table, ("run_id", "pipeline_name", "batch_id", "executed_at") + fields,
+                        [(run_id, pipeline, r["batch_id"], started_at, *(r[f] for f in fields))
+                         for r in data[name]])
+        conn.execute(
+            """UPDATE public.runs SET total_records = %(total_records)s,
+               total_batches = %(total_batches)s, malformed_count = %(malformed_count)s,
+               average_batch_size = %(average_batch_size)s, results_committed_at = clock_timestamp()
+               WHERE run_id = %(run_id)s""",
+            {"run_id": run_id, **result.totals})
+
+
+def write_completion(directory, run_id, elapsed, completed):
+    """Durable record of the measured runtime, written after the commit (used by --recover)."""
+    temporary = directory / "completion.tmp"
+    with temporary.open("x", encoding="utf-8") as stream:
+        json.dump({"run_id": str(run_id), "elapsed_seconds": elapsed,
+                   "completed_at": completed.isoformat()}, stream, allow_nan=False)
+        stream.flush()
+        os.fsync(stream.fileno())
+    temporary.replace(directory / "completion.json")
+
+
+def publish(conn, run_id, elapsed, completed):
+    changed = conn.execute(
+        """UPDATE public.runs SET elapsed_seconds = %s, completed_at = %s, status = 'COMPLETED'
+           WHERE run_id = %s AND status = 'RUNNING' AND results_committed_at IS NOT NULL""",
+        (elapsed, completed, run_id))
+    if changed.rowcount != 1:
+        raise ValueError(f"Run {run_id} is not ready for publication.")
+
+
+def record_failure(conn, run_id, message, *, allow_committed=False):
+    conn.execute(
+        """UPDATE public.runs SET status = 'FAILED', error_message = %s
+           WHERE run_id = %s AND status = 'RUNNING' AND (%s OR results_committed_at IS NULL)""",
+        (message.replace("\0", r"\u0000")[:8000], run_id, allow_committed))
+
+
+def recover(conn, run_id):
+    acquire_run_lock(conn, run_id)
+    row = conn.execute("SELECT status, started_at, results_committed_at FROM public.runs "
+                       "WHERE run_id = %s", (run_id,)).fetchone()
+    if row is None:
+        raise ValueError(f"Run {run_id} does not exist.")
+    status, started, committed = row
+    if status != "RUNNING":
+        return status
+    if committed is not None:
+        try:
+            record = json.loads((RUNS / str(run_id) / "completion.json").read_text(encoding="utf-8"))
+            elapsed = record["elapsed_seconds"]
+            completed = datetime.fromisoformat(record["completed_at"])
+            if (record["run_id"] != str(run_id) or type(elapsed) not in (float, int)
+                    or not math.isfinite(elapsed) or elapsed < 0 or completed.tzinfo is None
+                    or completed < started):
+                raise ValueError("invalid completion metadata")
+        except (OSError, KeyError, TypeError, ValueError, OverflowError):
+            pass
         else:
-            elapsed=time.perf_counter()-t0
-        avg = check.totals["average_batch_size"]
-        avg_text = f"{avg:.1f}" if avg is not None else "0"
-        print(f"SUCCESS: {pipeline}; {check.totals['total_records']} records; "
-              f"{check.totals['total_batches']} batches; "
-              f"{check.totals['malformed_count']} malformed; "
-              f"average batch {avg_text}; {elapsed:.3f}s" +
-              (" (database not loaded)" if no_db else "; results stored in PostgreSQL"))
+            publish(conn, run_id, elapsed, completed)
+            return "COMPLETED"
+    record_failure(conn, run_id, "Controller stopped without recoverable completion metadata.",
+                   allow_committed=True)
+    return "FAILED"
+
+
+# ---------------------------------------------------------------- reporting
+
+def report(conn, run_id):
+    from psycopg.rows import dict_row
+
+    with conn.cursor(row_factory=dict_row) as cursor:
+        cursor.execute(
+            """SELECT run_id, pipeline_name, engine_info->>'execution_mode' AS execution_mode,
+               batch_size, started_at, completed_at, elapsed_seconds, total_records,
+               total_batches, malformed_count, average_batch_size
+               FROM public.runs WHERE run_id = %s AND status = 'COMPLETED'""", (run_id,))
+        row = cursor.fetchone()
+        if row is None:
+            raise ValueError(f"Completed run {run_id} does not exist.")
+        cursor.execute("SELECT batch_id, record_count, malformed_count FROM public.run_batches "
+                       "WHERE run_id = %s ORDER BY batch_id", (run_id,))
+        row["batches"] = cursor.fetchall()
+        cursor.execute("SELECT phase_name, duration_seconds FROM public.phase_timings "
+                       "WHERE run_id = %s ORDER BY timing_id", (run_id,))
+        row["phase_timings"] = cursor.fetchall()
+        for table, fields, order in QUERY_TABLES.values():
+            cursor.execute(f"SELECT {', '.join(fields)} FROM public.{table} "
+                           f"WHERE run_id = %s AND batch_id IS NULL ORDER BY {order}", (run_id,))
+            row[table] = cursor.fetchall()
+        return row
+
+
+def summary(row):
+    """A short run report; --full prints every whole-run result row instead."""
+    lines = [
+        f"Run {row['run_id']}",
+        f"  pipeline        {row['pipeline_name']} ({row['execution_mode'] or 'unknown'} mode)",
+        f"  batch size      {row['batch_size']:,}",
+        f"  elapsed         {row['elapsed_seconds']:.1f} s  (adapter start to result commit)",
+        f"  records         {row['total_records']:,}  in {row['total_batches']} batches, "
+        f"average batch size {row['average_batch_size'] or 0:,.2f}",
+        f"  malformed       {row['malformed_count']:,}",
+    ]
+    for phase in row["phase_timings"]:
+        lines.append(f"  phase {phase['phase_name']:<12}{phase['duration_seconds']:.1f} s")
+    if row["batches"]:
+        lines.append("  batches         " + ", ".join(
+            f"{b['batch_id']}: {b['record_count']:,} ({b['malformed_count']} malformed)"
+            for b in row["batches"]))
+    q1, q2, q3 = row["q1_daily_traffic"], row["q2_top_resources"], row["q3_hourly_errors"]
+    days = sorted({r["log_date"] for r in q1})
+    lines.append(f"  Q1 daily traffic   {len(q1)} rows, {len(days)} days"
+                 + (f" ({days[0]} to {days[-1]})" if days else ""))
+    lines.append(f"  Q2 top resources   {len(q2)} rows" + ("; top 5:" if q2 else ""))
+    for r in q2[:5]:
+        lines.append(f"      {r['rank']:>2}. {r['resource_path']}  {r['request_count']:,} requests, "
+                     f"{r['distinct_host_count']:,} hosts")
+    lines.append(f"  Q3 hourly errors   {len(q3)} hours (an error is HTTP status 400-599)")
+    if q3:
+        worst = max(q3, key=lambda r: (r["error_rate"], r["error_request_count"]))
+        lines.append(f"      highest error rate {float(worst['error_rate']):.4f} on {worst['log_date']} "
+                     f"{worst['log_hour']:02d}:00 ({worst['error_request_count']} of "
+                     f"{worst['total_request_count']} requests)")
+    return "\n".join(lines)
+
+
+def list_runs(conn):
+    rows = conn.execute(
+        """SELECT run_id, pipeline_name, engine_info->>'execution_mode', status, batch_size,
+           elapsed_seconds, total_records, started_at FROM public.runs ORDER BY started_at""").fetchall()
+    print(f"{'run_id':<36}  {'pipeline':<9}  {'mode':<10}  {'status':<9}  {'batch':>9}  "
+          f"{'elapsed_s':>9}  {'records':>9}  started (UTC)")
+    for run_id, name, mode, status, batch, elapsed, records, started in rows:
+        print(f"{str(run_id):<36}  {name:<9}  {mode or '-':<10}  {status:<9}  {batch:>9,}  "
+              f"{'' if elapsed is None else f'{elapsed:.1f}':>9}  "
+              f"{'' if records is None else records:>9}  {started:%Y-%m-%d %H:%M:%S}")
+
+
+# ---------------------------------------------------------------- one run
+
+def execute(pipeline, batch_size, inputs=None, output_dir=None, no_db=False, debug_parsed=False,
+            full=False):
+    config = load_config()
+    pipeline = canonical_name(pipeline)
+    inputs = [repo_path(p).resolve() for p in (inputs or default_input_files(config))]
+    if batch_size <= 0:
+        raise ValueError("Batch size must be a positive integer")
+    for path in inputs:
+        if not path.is_file():
+            raise FileNotFoundError(f"Input file not found: {path}")
+    run_id = uuid.uuid4()
+    directory = RUNS / str(run_id)
+    out = Path(output_dir).resolve() if output_dir else directory / "output"
+    if out.exists():
+        raise FileExistsError(f"Run output already exists: {out}")
+    command = launcher(pipeline)
+    # Untimed preparation: engine check and input verification.
+    engine = engine_info(command)
+    verification = None if no_db else verified_inputs(inputs, config["dataset"]["encoding"])
+    command += ["--batch-size", str(batch_size), "--output-dir", str(out)]
+    for p in inputs:
+        command += ["--input", str(p)]
+    if debug_parsed:
+        command.append("--debug-parsed")
+    directory.mkdir(parents=True, exist_ok=True)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    log_path = directory / "adapter.log"
+
+    conn = None if no_db else _db_connect()
+    try:
+        if conn is not None:
+            from psycopg.types.json import Jsonb
+            acquire_run_lock(conn, run_id)
+        print(f"Starting {pipeline} run {run_id} ({engine.get('execution_mode', 'unknown')} mode, "
+              f"batch size {batch_size:,})\nAdapter log: {log_path}", flush=True)
+        started_at = datetime.now(timezone.utc)
+        start = perf_counter()
+        try:
+            if conn is not None:
+                environment = {"platform": platform.platform(), "architecture": platform.machine(),
+                               "python": platform.python_version(),
+                               "postgresql": conn.info.server_version}
+                conn.execute(
+                    """INSERT INTO public.runs (run_id, pipeline_name, batch_size, status, started_at,
+                       input_files, engine_info, environment)
+                       VALUES (%s, %s, %s, 'RUNNING', %s, %s, %s, %s)""",
+                    (run_id, pipeline, batch_size, started_at, Jsonb(verification["files"]),
+                     Jsonb(engine), Jsonb(environment)))
+            with log_path.open("wb") as log:
+                adapter = subprocess.run(command, cwd=REPO_ROOT, stdout=log, stderr=subprocess.STDOUT)
+            if adapter.returncode != 0:
+                tail = log_path.read_bytes()[-2000:].decode("utf-8", "replace")
+                raise RuntimeError(f"{pipeline} adapter exited with {adapter.returncode}:\n{tail}")
+            check = validate_output(out, batch_size, require_parsed=debug_parsed)
+            if not check.ok:
+                raise RuntimeError("Output validation failed:\n" + "\n".join(check.errors[:30]))
+            if conn is None:
+                elapsed = perf_counter() - start
+                avg = check.totals["average_batch_size"]
+                print(f"SUCCESS (database not loaded): {pipeline}; {check.totals['total_records']:,} records; "
+                      f"{check.totals['total_batches']} batches; {check.totals['malformed_count']} malformed; "
+                      f"average batch {avg if avg is None else f'{avg:,.2f}'}; {elapsed:.1f} s "
+                      f"(excludes the PostgreSQL load; do not use for runtime comparisons)\nOutput: {out}")
+                return 0
+            problems = check_current(verification, inputs)
+            if problems:
+                raise ValueError("Inputs changed during the run:\n" + "\n".join(problems))
+            store_results(conn, run_id, pipeline, started_at, check)
+            elapsed = perf_counter() - start
+            completed_at = datetime.now(timezone.utc)
+            write_completion(directory, run_id, elapsed, completed_at)
+            publish(conn, run_id, elapsed, completed_at)
+        except (Exception, KeyboardInterrupt) as error:
+            if conn is not None and not conn.closed:
+                try:
+                    record_failure(conn, run_id, str(error) or type(error).__name__)
+                except Exception as failure_error:
+                    print(f"Could not record failure in PostgreSQL: {failure_error}", file=sys.stderr)
+                print(f"Run {run_id} stopped. Use --recover {run_id} to resolve it if it stays RUNNING.",
+                      file=sys.stderr)
+            raise
+        row = report(conn, run_id)
+        print(json.dumps(row, indent=2, default=str) if full else summary(row))
         return 0
-    except Exception as exc:
-        if db: db.close()
-        if not no_db:
-            try:
-                db=_db_connect()
-                with db.transaction():
-                    with db.cursor() as cur: cur.execute("UPDATE runs SET status='FAILED',error_message=%s WHERE run_id=%s",(str(exc)[:8000],run_id))
-            except Exception as db_exc: print(f"Could not record failure in PostgreSQL: {db_exc}",file=sys.stderr)
-            finally:
-                if db: db.close()
-        print(f"FAILED: {exc}",file=sys.stderr)
-        return 1
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def main(argv=None):
     load_dotenv()
-    config=load_config()
-    ap=argparse.ArgumentParser(description="Run one NASA log analytics pipeline")
-    ap.add_argument("--pipeline",choices=[a["name"].lower() for a in config["pipelines"]["adapters"]])
-    ap.add_argument("--batch-size",type=int)
-    ap.add_argument("--input",action="append",help="Input path; repeat to preserve source order")
-    ap.add_argument("--output-dir",help="Fresh output directory (default: results/<run-id>)")
-    ap.add_argument("--no-db",action="store_true",help="Execute and validate without PostgreSQL persistence")
-    ap.add_argument("--debug-parsed",action="store_true",help="Ask the adapter to write parsed_records.jsonl")
-    args=ap.parse_args(argv)
+    config = load_config()
+    names = [a["name"].lower() for a in config["pipelines"]["adapters"]]
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--pipeline", type=str.lower, choices=names)
+    ap.add_argument("--batch-size", type=int)
+    ap.add_argument("--input", action="append", help="Input path; repeat to preserve source order")
+    ap.add_argument("--output-dir", help="Fresh output directory (default: <runs dir>/<run-id>/output)")
+    ap.add_argument("--no-db", action="store_true",
+                    help="Run and validate without PostgreSQL (development only; not a benchmark)")
+    ap.add_argument("--debug-parsed", action="store_true", help="Ask the adapter to write parsed_records.jsonl")
+    ap.add_argument("--full", action="store_true", help="Print every whole-run result row as JSON")
+    stored = ap.add_mutually_exclusive_group()
+    stored.add_argument("--list", action="store_true", help="List stored runs")
+    stored.add_argument("--report", type=uuid.UUID, metavar="RUN_ID", help="Show a completed run")
+    stored.add_argument("--recover", type=uuid.UUID, metavar="RUN_ID", help="Resolve a run left RUNNING")
+    args = ap.parse_args(argv)
     try:
-        pipeline=args.pipeline
-        batch=args.batch_size
-        if not pipeline: pipeline,batch=_interactive(config)
-        elif batch is None: batch=default_batch_size(config)
-        return execute(pipeline,batch,args.input,args.output_dir,args.no_db,args.debug_parsed)
-    except (ValueError,StartError,FileNotFoundError,FileExistsError,RuntimeError) as exc:
-        print(f"Cannot start run: {exc}",file=sys.stderr)
+        if args.list or args.report or args.recover:
+            conn = _db_connect()
+            try:
+                if args.list:
+                    list_runs(conn)
+                elif args.recover:
+                    print(f"{args.recover}: {recover(conn, args.recover)}")
+                else:
+                    row = report(conn, args.report)
+                    print(json.dumps(row, indent=2, default=str) if args.full else summary(row))
+            finally:
+                conn.close()
+            return 0
+        pipeline, batch = args.pipeline, args.batch_size
+        if not pipeline:
+            pipeline, batch = _interactive(config)
+        elif batch is None:
+            batch = default_batch_size(config)
+        return execute(pipeline, batch, args.input, args.output_dir, args.no_db, args.debug_parsed, args.full)
+    except (ValueError, StartError, FileNotFoundError, FileExistsError) as exc:
+        print(f"Cannot start run: {exc}", file=sys.stderr)
         return 2
+    except Exception as exc:
+        print(f"FAILED: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

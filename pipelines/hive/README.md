@@ -11,7 +11,7 @@ This adapter implements the shared NASA HTTP Web Server Log ETL and analytics wo
 
 ## Prerequisites
 
-- **Java**: OpenJDK / JDK 8 (`JAVA_HOME`)
+- **Java**: OpenJDK 11 (`JAVA_HOME`); tested with Hive 4.0.1 and Hadoop 3.3.6. Hive 4.1 and later need Java 17
 - **Apache Hadoop**: 3.x (`HADOOP_HOME`, `hadoop`/`hdfs` on `PATH`)
 - **Apache Hive**: 4.x (`HIVE_HOME`, defaults to `/usr/local/hive` if unset; `beeline` and `schematool` on `PATH`)
 - **Python**: 3.11+ with `requirements.txt` installed (`psycopg` for PostgreSQL persistence)
@@ -30,7 +30,8 @@ python3 -m pipelines.hive.adapter --engine-info
 | `HIVE_HOME` | `/usr/local/hive` | Apache Hive installation directory |
 | `HADOOP_HOME` | auto-detected from `PATH` | Apache Hadoop installation directory |
 | `JAVA_HOME` | auto-detected from `PATH` | JDK installation directory |
-| `HIVE_EXECUTION_MODE` | `auto` | `auto`, `local`, or `yarn` (`hdfs`). In `auto`, uses HDFS/YARN if reachable, otherwise falls back to local mode |
+| `HADOOP_EXECUTION_MODE` | `pipelines.hadoop_execution_mode` in the config (`yarn`) | Shared with Pig and MapReduce: `local` (local file system, LocalJobRunner) or `yarn` (HDFS and YARN). In `yarn` mode the adapter fails if HDFS is unreachable instead of falling back |
+| `HIVE_EXECUTION_MODE` | unset | Overrides the shared mode for Hive alone (`local`, `yarn`; `hdfs` = `yarn`). Leave unset for benchmarks so all engines run in the same mode |
 | `HIVE_JDBC_URL` | `jdbc:hive2://` | Embedded Beeline by default (auto-initializes an isolated Derby metastore per run); set to connect to an external HiveServer2 (each run uses an isolated temporary database `nosql_hive_<id>` and drops it on completion) |
 | `HIVE_USER`, `HIVE_PASSWORD` | unset | Optional credentials for an external HiveServer2 |
 | `HADOOP_HEAPSIZE` | `2048` | JVM max heap in MB for Beeline / embedded HiveServer2 (overrides Hive's 256 MB default) |
@@ -66,7 +67,8 @@ Place the decompressed NASA logs at `data/raw/NASA_access_log_Jul95` and `data/r
 # With PostgreSQL loading (requires .env and running PostgreSQL with database/schema.sql applied)
 python3 controller/main.py --pipeline hive --batch-size 1000000
 
-# Without PostgreSQL (local validation only)
+# Without PostgreSQL (development only; the runtime excludes the database load,
+# so do not use it to compare pipelines)
 python3 controller/main.py --pipeline hive --batch-size 1000000 --no-db
 ```
 
@@ -81,4 +83,4 @@ python3 controller/main.py --pipeline hive --batch-size 1000000 --no-db \
 ## Troubleshooting
 
 - If a run fails, diagnostic artifacts (generated `run.hql`, `hive-site.xml`, and Beeline/Hadoop logs in `engine.log`) are preserved under `<output_dir>/_work/`.
-- To force local execution even when Hadoop config points to an unreachable HDFS NameNode, set `HIVE_EXECUTION_MODE=local`.
+- If HDFS is not running, a `yarn` run stops with an error. Start HDFS and YARN, or run every engine with `HADOOP_EXECUTION_MODE=local`.

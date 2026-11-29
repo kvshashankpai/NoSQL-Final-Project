@@ -54,7 +54,7 @@ The user selects exactly one pipeline for each run.
 
 1. Streamlit collects the selected pipeline and batch size.
 2. The Python controller validates the configuration and creates a UUID run ID.
-3. The controller records the UTC start time and starts the runtime timer, then inserts the run row with status `RUNNING`. The controller cannot see when an adapter starts reading, so the timer starts before the adapter is launched and backend startup (JVM, Hadoop, database connections) is included for every pipeline.
+3. After checking the engine and verifying the inputs (both untimed), the controller records the UTC start time and starts the runtime timer, then inserts the run row with status `RUNNING`. The controller cannot see when an adapter starts reading, so the timer starts before the adapter is launched and backend startup (JVM, Hadoop, database connections) is included for every pipeline.
 4. The controller invokes exactly one backend adapter, passing the original input paths in order, the batch size, and a fresh output directory.
 5. The selected adapter reads the source files, numbers records continuously, assigns batches, parses records, and executes Q1, Q2, and Q3 within its own backend technology.
 6. The adapter writes the agreed JSONL output files.
@@ -65,52 +65,52 @@ The user selects exactly one pipeline for each run.
 
 The Python controller coordinates the work; it does not replace the ETL or analytics implementation of any backend.
 
-### Phase 1 prototype (MapReduce)
+### Running the pipelines
 
-The Phase 1 executable prototype is Hadoop MapReduce. The menu keeps all four planned pipeline choices visible, while the MapReduce launcher is the implemented production path at this stage. The other launchers remain unset until those adapters are built; choosing one reports that it is unavailable and does not create a database run.
+All four adapters are implemented and registered in `config/project_config.json`:
 
-See [`pipelines/mapreduce/README.md`](pipelines/mapreduce/README.md) for the MapReduce-specific architecture, Java job map, setup, execution, outputs, and troubleshooting guide.
+| Pipeline | Launcher | Details |
+|---|---|---|
+| Hadoop MapReduce | `{python} pipelines/mapreduce/adapter.py` | [`pipelines/mapreduce/README.md`](pipelines/mapreduce/README.md) |
+| Apache Pig | `{python} -m pipelines.pig.adapter` | [`pipelines/pig/README.md`](pipelines/pig/README.md) |
+| Apache Hive | `{python} -m pipelines.hive.adapter` | [`pipelines/hive/README.md`](pipelines/hive/README.md) |
+| MongoDB | `{python} pipelines/mongodb/adapter.py` | [`pipelines/mongodb/README.md`](pipelines/mongodb/README.md) |
 
-From the repository root, start the interactive menu with:
+`controller/main.py` is the single controller for every pipeline. From the repository root:
 
 ```bash
-python3 controller/main.py
-```
-
-For repeatable execution, use the CLI:
-
-```bash
+python3 controller/main.py                                         # interactive menu
 python3 controller/main.py --pipeline mapreduce --batch-size 1000000
+python3 controller/main.py --pipeline hive --batch-size 100000 --input data/raw/NASA_access_log_Jul95 --input data/raw/NASA_access_log_Aug95
+python3 controller/main.py --list                                  # stored runs
+python3 controller/main.py --report RUN_ID [--full]                # one run: summary, or every result row
+python3 controller/main.py --recover RUN_ID                        # resolve a run left RUNNING
 ```
 
-The default input order comes from `config/project_config.json` and expects `data/raw/NASA_access_log_Jul95` followed by `data/raw/NASA_access_log_Aug95`. A custom batch size and explicit input list can be supplied without editing source:
+Before the timer starts, the controller checks the engine (`--engine-info`) and verifies the inputs (order, size and SHA-256; the record is reused while the files are unchanged). A run then prints a short summary: runtime, records, batches, malformed count, phase timings and highlights of Q1–Q3. The adapter log and JSONL output are in `results/<run-id>/` (or `$NOSQL_RUNS_DIR/<run-id>/`).
 
-```bash
-python3 controller/main.py --pipeline mapreduce --batch-size 100000 --input data/raw/NASA_access_log_Jul95 --input data/raw/NASA_access_log_Aug95
-```
+`--no-db` runs the adapter and validates its output without PostgreSQL. It is for development only: its runtime excludes the result load, so it is not the runtime defined in the brief and must not be used to compare pipelines.
 
-To execute the synthetic parsing fixture through the controller and validate its JSONL outputs without PostgreSQL:
+**Execution mode.** Pig, MapReduce and Hive share one setting, `pipelines.hadoop_execution_mode` (`yarn` or `local`), which `HADOOP_EXECUTION_MODE` overrides. Every run stores the mode in `runs.engine_info`. Compare runtimes only between runs in the same mode. MongoDB always runs as a standalone server.
+
+To execute a fixture through the controller without PostgreSQL:
 
 ```bash
 python3 controller/main.py --pipeline mapreduce --batch-size 10 --input tests/fixtures/parsing/input/cases.log --no-db --output-dir /tmp/nosql-mapreduce-smoke
 ```
 
-Install Python requirements and ensure Hadoop 3.x (`hadoop` command) is on `PATH`. For database persistence, configure `.env` from `.env.example`, start PostgreSQL with `docker compose up -d postgres`, and apply the schema once:
+To check an adapter against all five fixtures: `python3 -m controller.fixture_runner --pipeline Pig`.
+
+Install the Python requirements and the engines (see `docs/ENVIRONMENT.md`; `wsl/README.md` covers a single Windows/WSL machine). For database persistence, configure `.env` from `.env.example`, start PostgreSQL with `docker compose up -d postgres`, and apply the schema once:
 
 ```bash
 python3 -m pip install -r requirements.txt
 cp .env.example .env
 docker compose up -d postgres
-psql -h localhost -U etl -d nosql_final_project -v ON_ERROR_STOP=1 -f database/schema.sql
+psql -h localhost -p 5433 -U etl -d nosql_final_project -v ON_ERROR_STOP=1 -f database/schema.sql   # compose maps PostgreSQL to port 5433
 ```
 
-After placing both NASA source files in `data/raw/`, run the full configured dataset with:
-
-```bash
-python3 controller/main.py --pipeline mapreduce --batch-size 1000000
-```
-
-Omit `--pipeline` to select MapReduce interactively. Each run uses a fresh `results/<run-id>/` directory. `--no-db` is intended for local adapter development; normal runs validate first and then load their results to PostgreSQL.
+Each run uses a fresh output directory; normal runs validate first and then load their results to PostgreSQL.
 
 ### Adapter command-line contract
 
@@ -333,12 +333,14 @@ Update this section as implementation progresses:
 - [x] Shared staging stage for record numbering and batches (`etl_common/staging.py`)
 - [x] Fixture runner for any adapter (`python -m controller.fixture_runner --pipeline <name>`)
 - [x] PostgreSQL schema (`database/schema.sql`)
-- [ ] Controller run lifecycle, transactional loader and recovery
+- [x] Controller run lifecycle, transactional loader and recovery (`controller/main.py`)
 - [ ] Report and Streamlit frontend with run history and comparison
-- [ ] Apache Pig adapter
-- [x] Phase 1 Hadoop MapReduce adapter and controller CLI (fixture validated)
-- [ ] Cross-pipeline parsing and batching validation
-- [ ] Full-dataset correctness validation
+- [x] Hadoop MapReduce adapter (all fixtures pass)
+- [x] Apache Pig adapter (all fixtures pass)
+- [x] Apache Hive adapter (all fixtures pass)
+- [x] MongoDB adapter (all fixtures pass)
+- [x] Cross-pipeline parsing and batching validation (shared fixtures)
+- [x] Full-dataset correctness validation: all four pipelines give identical results at batch size 1,000,000
 - [ ] Repeated benchmark trials
 
 ## 13. Documentation

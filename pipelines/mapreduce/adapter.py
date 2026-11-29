@@ -17,7 +17,6 @@ import sys
 import tempfile
 import time
 import traceback
-from collections import defaultdict
 from pathlib import Path
 from uuid import uuid4
 
@@ -429,6 +428,8 @@ def process_batch(batch_id, staged_input, work_dir, batch_size):
     q1_records = run_q1(parser_dir, q1_dir)
     q2_records = run_q2(parser_dir, q2_dir)
     q3_records = run_q3(parser_dir, q3_dir)
+    # Per-batch top N is selected by the TopResources job, not in Python.
+    top_records = run_top20(q2_dir, work_dir / "top20")
 
     return {
         "batch_id": batch_id,
@@ -436,6 +437,7 @@ def process_batch(batch_id, staged_input, work_dir, batch_size):
         "q1_records": q1_records,
         "q2_records": q2_records,
         "q3_records": q3_records,
+        "top_records": top_records,
     }
 
 
@@ -536,30 +538,21 @@ def main():
                 samples.append({"source_file": r["source_file"], "record_number": r["record_number"], "batch_id": bid,
                                 "reason": r["reason"], "raw_line": raw_by_id.get(r["record_number"], "")})
             q1_rows.extend(dict(batch_id=bid, **r) for r in result["q1_records"])
-            q2 = sorted(result["q2_records"], key=lambda r: (-r["request_count"], r["resource_path"].encode("utf-8")))[:20]
-            q2_rows.extend(dict(batch_id=bid, rank=i, **r) for i, r in enumerate(q2, 1))
+            q2_rows.extend(dict(batch_id=bid, **r) for r in result["top_records"])
             q3_rows.extend(dict(batch_id=bid, **r) for r in result["q3_records"])
 
-        # Whole-run Q1/Q3 aggregate from batch outputs. For Q2, re-aggregate all
-        # parsed records in Hadoop so distinct hosts are deduplicated globally.
-        q1_global = defaultdict(lambda: [0, 0])
-        for r in q1_rows:
-            a=q1_global[(r["log_date"],r["status_code"])]; a[0]+=r["request_count"]; a[1]+=r["total_bytes"]
-        q1_rows += [dict(batch_id=None,log_date=k[0],status_code=k[1],request_count=v[0],total_bytes=v[1]) for k,v in sorted(q1_global.items())]
-        q3_global = defaultdict(lambda: [0,0,set()])
-        for r in parsed_all:
-            if r["valid"]:
-                a=q3_global[(r["log_date"],r["log_hour"])]
-                a[1]+=1
-                if 400 <= r["status_code"] <= 599:
-                    a[0]+=1; a[2].add(r["host"])
-        q3_rows += [dict(batch_id=None,log_date=k[0],log_hour=k[1],error_request_count=v[0],total_request_count=v[1],error_rate=v[0]/v[1],distinct_error_hosts=len(v[2])) for k,v in sorted(q3_global.items())]
-        global_top=[]
+        # Whole run: Hadoop jobs over every batch's parsed records (never a merge
+        # of per-batch results, which would double-count distinct hosts).
+        global_top = []
         if parsed_all:
-            merged=work / "all-parsed.jsonl"
+            merged = work / "all-parsed.jsonl"
             write_jsonl(merged, parsed_all)
-            agg=work / "global-q2"; run_q2(merged, agg)
-            global_top=run_top20(agg, work / "global-top20")
+            q1_rows += [dict(batch_id=None, **r) for r in sorted(
+                run_q1(merged, work / "global-q1"), key=lambda r: (r["log_date"], r["status_code"]))]
+            q3_rows += [dict(batch_id=None, **r) for r in sorted(
+                run_q3(merged, work / "global-q3"), key=lambda r: (r["log_date"], r["log_hour"]))]
+            run_q2(merged, work / "global-q2")
+            global_top = run_top20(work / "global-q2", work / "global-top20")
         q2_rows += [dict(batch_id=None, **r) for r in global_top]
         RUNNER.cleanup()
         timings.append({"phase_name":"processing","duration_seconds":time.perf_counter()-process_start})
