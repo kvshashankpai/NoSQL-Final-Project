@@ -13,6 +13,7 @@ import time
 import traceback
 import uuid
 from collections import defaultdict
+from itertools import groupby
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -24,6 +25,7 @@ from etl_common.staging import iter_records
 
 INSERT_CHUNK = 5000
 TOP_N = 20
+SAMPLE_LIMIT = 100
 
 # MongoDB executes this function for each raw document. All field validation
 # and malformed reason selection happen in the database, not in Python.
@@ -95,35 +97,44 @@ def pipeline(scope=None):
     return stages
 
 
-def scoped_rows(collection, batch_ids):
+def query_scope(collection, scope):
+    """Q1, Q2 and Q3 for one batch (scope = batch_id) or the whole run (scope = None)."""
     daily=[]; top=[]; hourly=[]
-    scopes=[*batch_ids, None]
-    for scope in scopes:
-        match={"parsed.valid":True}
-        if scope is not None: match["batch_id"]=scope
-        for row in collection.aggregate([
-            {"$match":match},
-            {"$group":{"_id":{"date":"$parsed.log_date","status":"$parsed.status_code"},
-                        "request_count":{"$sum":1},"total_bytes":{"$sum":"$parsed.bytes_transferred"}}},
-            {"$sort":{"_id.date":1,"_id.status":1}},
-            {"$project":{"_id":0,"batch_id":{"$literal":scope},"log_date":"$_id.date",
-                          "status_code":"$_id.status","request_count":1,"total_bytes":1}},
-        ]): daily.append(row)
-        for rank,row in enumerate(collection.aggregate(pipeline(scope), collation={"locale":"simple"}),1):
-            row["batch_id"]=scope; row["rank"]=rank; top.append(row)
-        for row in collection.aggregate([
-            {"$match":match},
-            {"$group":{"_id":{"date":"$parsed.log_date","hour":"$parsed.log_hour"},
-                        "total":{"$sum":1},
-                        "errors":{"$sum":{"$cond":[{"$and":[{"$gte":["$parsed.status_code",400]},{"$lte":["$parsed.status_code",599]}]},1,0]}},
-                        "error_hosts":{"$addToSet":{"$cond":[{"$and":[{"$gte":["$parsed.status_code",400]},{"$lte":["$parsed.status_code",599]}]},"$parsed.host",None]}}}},
-            {"$sort":{"_id.date":1,"_id.hour":1}},
-            {"$project":{"_id":0,"batch_id":{"$literal":scope},"log_date":"$_id.date","log_hour":"$_id.hour",
-                          "error_request_count":"$errors","total_request_count":"$total",
-                          "error_rate":{"$divide":["$errors","$total"]},
-                          "distinct_error_hosts":{"$subtract":[{"$size":"$error_hosts"},{"$cond":[{"$in":[None,"$error_hosts"]},1,0]}]}}},
-        ]): hourly.append(row)
+    match={"parsed.valid":True}
+    if scope is not None: match["batch_id"]=scope
+    for row in collection.aggregate([
+        {"$match":match},
+        {"$group":{"_id":{"date":"$parsed.log_date","status":"$parsed.status_code"},
+                    "request_count":{"$sum":1},"total_bytes":{"$sum":"$parsed.bytes_transferred"}}},
+        {"$sort":{"_id.date":1,"_id.status":1}},
+        {"$project":{"_id":0,"batch_id":{"$literal":scope},"log_date":"$_id.date",
+                      "status_code":"$_id.status","request_count":1,"total_bytes":1}},
+    ], allowDiskUse=True): daily.append(row)
+    for rank,row in enumerate(collection.aggregate(pipeline(scope), collation={"locale":"simple"}, allowDiskUse=True),1):
+        row["batch_id"]=scope; row["rank"]=rank; top.append(row)
+    is_error={"$and":[{"$gte":["$parsed.status_code",400]},{"$lte":["$parsed.status_code",599]}]}
+    for row in collection.aggregate([
+        {"$match":match},
+        {"$group":{"_id":{"date":"$parsed.log_date","hour":"$parsed.log_hour"},
+                    "total":{"$sum":1},
+                    "errors":{"$sum":{"$cond":[is_error,1,0]}},
+                    "error_hosts":{"$addToSet":{"$cond":[is_error,"$parsed.host",None]}}}},
+        {"$sort":{"_id.date":1,"_id.hour":1}},
+        {"$project":{"_id":0,"batch_id":{"$literal":scope},"log_date":"$_id.date","log_hour":"$_id.hour",
+                      "error_request_count":"$errors","total_request_count":"$total",
+                      "error_rate":{"$divide":["$errors","$total"]},
+                      "distinct_error_hosts":{"$subtract":[{"$size":"$error_hosts"},{"$cond":[{"$in":[None,"$error_hosts"]},1,0]}]}}},
+    ], allowDiskUse=True): hourly.append(row)
     return daily,top,hourly
+
+
+PARSE_STAGES = [
+    {"$set":{"parsed":{"$function":{"body":PARSE_JS,"args":["$raw_line"],"lang":"js"}}}},
+    # Keep BSON integer fields exact (including signed 64-bit byte values).
+    {"$set":{"parsed.log_hour":{"$convert":{"input":"$parsed.log_hour","to":"int","onError":None,"onNull":None}},
+             "parsed.status_code":{"$convert":{"input":"$parsed.status_code","to":"int","onError":None,"onNull":None}},
+             "parsed.bytes_transferred":{"$convert":{"input":"$parsed.bytes_transferred","to":"long","onError":None,"onNull":None}}}},
+]
 
 
 def main():
@@ -133,8 +144,9 @@ def main():
             import pymongo
             from pymongo import MongoClient
             client=MongoClient(os.getenv("MONGO_URI","mongodb://localhost:27017"),serverSelectionTimeoutMS=3000)
-            print(json.dumps({"pipeline":"MongoDB","engine":"MongoDB aggregation framework","version":client.server_info()["version"],"pymongo":pymongo.version,"adapter":"pipelines/mongodb/adapter.py"},indent=2)); client.close(); return 0
+            print(json.dumps({"pipeline":"MongoDB","engine":"MongoDB aggregation framework","version":client.server_info()["version"],"pymongo":pymongo.version,"execution_mode":"standalone","adapter":"pipelines/mongodb/adapter.py"},indent=2)); client.close(); return 0
         except Exception as e: print(f"MongoDB engine unavailable: {e}",file=sys.stderr); return 1
+    client=None; db=None; created=[]
     try:
         try: from pymongo import MongoClient
         except ImportError as e: raise RuntimeError("MongoDB requires pymongo; run python3 -m pip install -r requirements.txt") from e
@@ -151,33 +163,45 @@ def main():
         client=MongoClient(uri,serverSelectionTimeoutMS=int(os.getenv("MONGO_TIMEOUT_MS","5000")))
         client.admin.command("ping")
         db=client[dbname]; suffix=uuid.uuid4().hex
-        raw=db[f"raw_{suffix}"]; parsed=db[f"parsed_{suffix}"]
-        timings=[]; counts=defaultdict(int); batch_ids=[]; samples=[]
-        started=time.perf_counter(); docs=[]
-        for rec in iter_records(inputs,batch_size):
-            counts[rec.batch_id]+=1
-            docs.append({"record_number":rec.record_number,"batch_id":rec.batch_id,"source_file":rec.source_file,"raw_line":rec.text})
-            if len(docs)>=INSERT_CHUNK: raw.insert_many(docs,ordered=False); docs=[]
-        if docs: raw.insert_many(docs,ordered=False)
-        batch_ids=sorted(counts)
-        timings.append({"phase_name":"ingest","duration_seconds":time.perf_counter()-started})
-        started=time.perf_counter()
-        raw.aggregate([{"$set":{"parsed":{"$function":{"body":PARSE_JS,"args":["$raw_line"],"lang":"js"}}}},
-                       # Keep BSON integer fields exact (including signed 64-bit byte values).
-                       {"$set":{"parsed.log_hour":{"$convert":{"input":"$parsed.log_hour","to":"int","onError":None,"onNull":None}},
-                                "parsed.status_code":{"$convert":{"input":"$parsed.status_code","to":"int","onError":None,"onNull":None}},
-                                "parsed.bytes_transferred":{"$convert":{"input":"$parsed.bytes_transferred","to":"long","onError":None,"onNull":None}}}},
-                       {"$merge":{"into":parsed.name,"on":"_id","whenMatched":"replace","whenNotMatched":"insert"}}],allowDiskUse=True)
+        parsed=db[f"parsed_{suffix}"]; created.append(parsed.name)
         parsed.create_index("batch_id"); parsed.create_index("record_number")
-        timings.append({"phase_name":"parse","duration_seconds":time.perf_counter()-started})
-        malformed_counts={r["_id"]:r["count"] for r in parsed.aggregate([
-            {"$match":{"parsed.valid":False}},{"$group":{"_id":"$batch_id","count":{"$sum":1}}}])}
-        batch_rows=[{"batch_id":b,"record_count":counts[b],"malformed_count":malformed_counts.get(b,0)} for b in batch_ids]
-        samples=[{"source_file":r["source_file"],"record_number":r["record_number"],"batch_id":r["batch_id"],
-                  "reason":r["parsed"]["reason"],"raw_line":r["raw_line"]}
-                 for r in parsed.find({"parsed.valid":False},{"_id":0}).sort("record_number",1).limit(100)]
-        started=time.perf_counter(); daily,top,hourly=scoped_rows(parsed,batch_ids)
-        timings.append({"phase_name":"aggregation","duration_seconds":time.perf_counter()-started})
+        phase=defaultdict(float)
+        batch_rows=[]; samples=[]; daily=[]; top=[]; hourly=[]
+
+        # One logical batch at a time: load its raw lines, parse them in MongoDB,
+        # then run Q1-Q3 for that batch. INSERT_CHUNK only limits insert_many size.
+        for batch_id, records in groupby(iter_records(inputs,batch_size), key=lambda r: r.batch_id):
+            started=time.perf_counter()
+            raw=db[f"raw_{suffix}_{batch_id}"]; created.append(raw.name)
+            count=0; docs=[]
+            for rec in records:
+                count+=1
+                docs.append({"record_number":rec.record_number,"batch_id":rec.batch_id,"source_file":rec.source_file,"raw_line":rec.text})
+                if len(docs)>=INSERT_CHUNK: raw.insert_many(docs,ordered=False); docs=[]
+            if docs: raw.insert_many(docs,ordered=False)
+            phase["ingest"]+=time.perf_counter()-started
+
+            started=time.perf_counter()
+            raw.aggregate(PARSE_STAGES+[{"$merge":{"into":parsed.name,"on":"_id","whenMatched":"replace","whenNotMatched":"insert"}}],
+                          allowDiskUse=True)
+            raw.drop(); created.remove(raw.name)
+            phase["parse"]+=time.perf_counter()-started
+
+            started=time.perf_counter()
+            malformed=parsed.count_documents({"batch_id":batch_id,"parsed.valid":False})
+            batch_rows.append({"batch_id":batch_id,"record_count":count,"malformed_count":malformed})
+            if malformed and len(samples)<SAMPLE_LIMIT:
+                for r in parsed.find({"batch_id":batch_id,"parsed.valid":False},{"_id":0}).sort("record_number",1).limit(SAMPLE_LIMIT-len(samples)):
+                    samples.append({"source_file":r["source_file"],"record_number":r["record_number"],"batch_id":r["batch_id"],
+                                    "reason":r["parsed"]["reason"],"raw_line":r["raw_line"]})
+            d,t,h=query_scope(parsed,batch_id); daily+=d; top+=t; hourly+=h
+            phase["aggregation"]+=time.perf_counter()-started
+
+        # Whole run: recomputed from every parsed record, never merged from batch results.
+        started=time.perf_counter()
+        d,t,h=query_scope(parsed,None); daily+=d; top+=t; hourly+=h
+        phase["aggregation"]+=time.perf_counter()-started
+
         outputs={"batches.jsonl":batch_rows,"daily_traffic.jsonl":daily,"top_resources.jsonl":top,
                  "hourly_errors.jsonl":hourly,"malformed_samples.jsonl":samples}
         if args.debug_parsed:
@@ -188,13 +212,17 @@ def main():
                 row.update({"valid":p["valid"],"reason":p["reason"]}); row.update({k:p.get(k) for k in fields}); rows.append(row)
             outputs["parsed_records.jsonl"]=rows
         for name,rows in outputs.items(): write_jsonl(out/name,rows)
-        write_jsonl(out/"phase_timings.jsonl",timings)
-        print(f"MongoDB completed: {len(batch_rows)} batches, {sum(counts.values())} records; outputs: {out}")
-        raw.drop(); parsed.drop(); client.close()
+        write_jsonl(out/"phase_timings.jsonl",[{"phase_name":k,"duration_seconds":v} for k,v in phase.items()])
+        print(f"MongoDB completed: {len(batch_rows)} batches, {sum(b['record_count'] for b in batch_rows)} records; outputs: {out}")
     except Exception as exc:
-        try: client.close()
-        except Exception: pass
         print(f"MongoDB adapter failed: {exc}",file=sys.stderr); traceback.print_exc(file=sys.stderr); return 1
+    finally:
+        # Temporary collections are dropped on success and on failure.
+        if db is not None:
+            for name in created:
+                try: db.drop_collection(name)
+                except Exception as drop_error: print(f"Could not drop {name}: {drop_error}",file=sys.stderr)
+        if client is not None: client.close()
     return 0
 
 if __name__ == "__main__": raise SystemExit(main())

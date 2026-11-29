@@ -68,37 +68,39 @@ shell's PostgreSQL settings.
 psql -v ON_ERROR_STOP=1 -d nosql_final_project -f database/schema.sql
 ```
 
-For a small database run, record the fixture's checksum in a separate
-verification directory and use that same directory when launching Pig.
+The shared controller runs Pig like every other pipeline. It verifies the
+inputs (untimed), runs the adapter, validates the output and loads PostgreSQL.
+For a small database run:
 
 ```bash
-python -m scripts.verify_inputs --input tests/fixtures/query/input/query.log \
-  --out-dir data/work/pig-verification
-python -m pipelines.pig.run --input tests/fixtures/query/input/query.log \
-  --batch-size 3 --verification-dir data/work/pig-verification
+python3 controller/main.py --pipeline pig --batch-size 3   --input tests/fixtures/query/input/query.log
 ```
 
 For the full dataset, place the uncompressed files at the paths in the shared
-config, record their checksums once and run Pig with the configured defaults.
-Keep enough disk space for one staged batch and Hadoop's parsed data and
-temporary files. Successful adapter runs clean up their HDFS workspace.
+config and run Pig with the configured defaults. Keep enough disk space for one
+staged batch and Hadoop's parsed data and temporary files. Successful adapter
+runs clean up their HDFS workspace.
 
 ```bash
-python -m scripts.verify_inputs
-python -m pipelines.pig.run
+python3 controller/main.py --pipeline pig --batch-size 1000000
 ```
 
-The elapsed time starts before the input read and includes staging, HDFS
-transfers, Pig execution, validation and the PostgreSQL results commit. Input
-hashing, completion publication and report reads are outside that interval.
-The runner prints the stored whole-run results and batch statistics.
+The elapsed time starts just before the adapter is launched and includes
+staging, HDFS transfers, Pig execution, validation and the PostgreSQL results
+commit. Input hashing and report reads are outside that interval. The adapter
+also writes `phase_timings.jsonl` (staging, pig, collect). The controller
+prints a summary of the stored run.
+
+Execution mode follows the shared `pipelines.hadoop_execution_mode` setting
+(`HADOOP_EXECUTION_MODE` overrides it): `yarn` runs `pig -x mapreduce` with HDFS,
+`local` runs `pig -x local` on the local file system.
 
 ```bash
-python -m pipelines.pig.run --report RUN_UUID
-python -m pipelines.pig.run --recover RUN_UUID
+python3 controller/main.py --report RUN_UUID
+python3 controller/main.py --recover RUN_UUID
 ```
 
 Use recovery only for a run left pending by an interrupted controller. It
 checks the run's PostgreSQL session lock before touching it and uses the exact
 elapsed time from the local completion record when available. Keep the matching
-`runs/RUN_UUID` directory until recovery or publication completes.
+`results/RUN_UUID` (or `$NOSQL_RUNS_DIR/RUN_UUID`) directory until recovery or publication completes.

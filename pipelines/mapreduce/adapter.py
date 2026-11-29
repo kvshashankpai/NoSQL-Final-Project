@@ -17,8 +17,8 @@ import sys
 import tempfile
 import time
 import traceback
-from collections import defaultdict
 from pathlib import Path
+from uuid import uuid4
 
 # Ensure the project root is available when this adapter is run directly.
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -31,6 +31,7 @@ from etl_common.config import (
     default_input_files,
     default_batch_size,
     adapter_config,
+    hadoop_execution_mode,
     repo_path,
 )
 
@@ -42,7 +43,7 @@ def engine_info():
     info = {
         "pipeline": "MapReduce",
         "engine": "Hadoop MapReduce",
-        "execution_mode": "local",
+        "execution_mode": hadoop_execution_mode(),
         "adapter": "pipelines/mapreduce/adapter.py",
     }
     print(json.dumps(info, indent=2))
@@ -115,8 +116,81 @@ def read_part_files(output_dir):
     return lines
 
 
+class HadoopRunner:
+    """Runs driver jobs in the configured execution mode.
+
+    local: LocalJobRunner on the local file system.
+    yarn:  job data lives in HDFS and each job is a YARN application, like the
+           Pig adapter. Outputs are copied back to the local output directory;
+           an output that is the input of a later job is read from HDFS again.
+    """
+
+    def __init__(self, mode):
+        self.mode = mode
+        self.remote = {}
+        self.root = f"/tmp/nosql-mapreduce-{uuid4().hex}"
+        self.started = False
+        self.names = 0
+
+    def _run(self, command, what):
+        result = subprocess.run(command, capture_output=True, text=True)
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"{what} failed.\nCommand: {' '.join(command)}\n"
+                f"STDOUT:\n{result.stdout[-3000:]}\nSTDERR:\n{result.stderr[-3000:]}"
+            )
+        return result
+
+    def path(self, kind):
+        self.names += 1
+        return f"{self.root}/{kind}-{self.names}"
+
+    def dfs(self, *args):
+        return self._run(["hdfs", "dfs", *args], "hdfs dfs " + args[0])
+
+    def to_hdfs(self, local):
+        local = Path(local).resolve()
+        if local in self.remote:
+            return self.remote[local]
+        if not self.started:
+            self.dfs("-mkdir", "-p", self.root)
+            self.started = True
+        remote = self.path("in")
+        self.dfs("-put", str(local), remote)
+        self.remote[local] = remote
+        return remote
+
+    def job(self, jar, driver_class, input_path, output_dir, driver_args):
+        if self.mode == "local":
+            options = ["-D", "mapreduce.framework.name=local", "-D", "fs.defaultFS=file:///"]
+            source, target = str(Path(input_path).resolve()), str(output_dir.resolve())
+        else:
+            options = ["-D", "mapreduce.framework.name=yarn"]
+            if not self.started:
+                self.dfs("-mkdir", "-p", self.root)
+                self.started = True
+            source = self.to_hdfs(input_path)
+            target = self.path("out")
+        command = ["hadoop", "jar", str(jar), driver_class, *options, source, target,
+                   *[str(arg) for arg in driver_args]]
+        result = self._run(command, f"Hadoop job {driver_class}")
+        if self.mode == "yarn":
+            output_dir.parent.mkdir(parents=True, exist_ok=True)
+            self.dfs("-get", target, str(output_dir))
+            self.remote[output_dir.resolve()] = target
+        return result
+
+    def cleanup(self):
+        if self.started:
+            self.dfs("-rm", "-r", "-skipTrash", self.root)
+            self.started = False
+
+
+RUNNER = None
+
+
 def run_hadoop_job(driver_class, input_path, output_dir, *driver_args):
-    """Execute one existing Java MapReduce driver locally."""
+    """Execute one existing Java MapReduce driver in the configured mode."""
     output_dir = Path(output_dir)
     jar_path = REPO_ROOT / "pipelines" / "mapreduce" / "build" / "mapreduce-parser.jar"
 
@@ -128,31 +202,7 @@ def run_hadoop_job(driver_class, input_path, output_dir, *driver_args):
             f"Hadoop output directory already exists: {output_dir}"
         )
 
-    command = [
-        "hadoop",
-        "jar",
-        str(jar_path),
-        driver_class,
-        str(Path(input_path).resolve()),
-        str(output_dir.resolve()),
-        *[str(arg) for arg in driver_args],
-    ]
-
-    result = subprocess.run(
-        command,
-        capture_output=True,
-        text=True,
-    )
-
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"Hadoop job failed for {driver_class}.\\n"
-            f"Command: {' '.join(command)}\\n"
-            f"STDOUT:\\n{result.stdout}\\n"
-            f"STDERR:\\n{result.stderr}"
-        )
-
-    return result
+    return RUNNER.job(jar_path, driver_class, input_path, output_dir, driver_args)
 
 
 def run_q1(parsed_input, output_dir):
@@ -378,6 +428,8 @@ def process_batch(batch_id, staged_input, work_dir, batch_size):
     q1_records = run_q1(parser_dir, q1_dir)
     q2_records = run_q2(parser_dir, q2_dir)
     q3_records = run_q3(parser_dir, q3_dir)
+    # Per-batch top N is selected by the TopResources job, not in Python.
+    top_records = run_top20(q2_dir, work_dir / "top20")
 
     return {
         "batch_id": batch_id,
@@ -385,6 +437,7 @@ def process_batch(batch_id, staged_input, work_dir, batch_size):
         "q1_records": q1_records,
         "q2_records": q2_records,
         "q3_records": q3_records,
+        "top_records": top_records,
     }
 
 
@@ -434,8 +487,10 @@ def main():
         engine_info()
         return 0
 
+    global RUNNER
     try:
         runtime = resolve_runtime(args)
+        RUNNER = HadoopRunner(hadoop_execution_mode(runtime["config"]))
         if not args.output_dir:
             raise ValueError("--output-dir is required for execution")
         inputs = runtime["inputs"]
@@ -483,31 +538,23 @@ def main():
                 samples.append({"source_file": r["source_file"], "record_number": r["record_number"], "batch_id": bid,
                                 "reason": r["reason"], "raw_line": raw_by_id.get(r["record_number"], "")})
             q1_rows.extend(dict(batch_id=bid, **r) for r in result["q1_records"])
-            q2 = sorted(result["q2_records"], key=lambda r: (-r["request_count"], r["resource_path"].encode("utf-8")))[:20]
-            q2_rows.extend(dict(batch_id=bid, rank=i, **r) for i, r in enumerate(q2, 1))
+            q2_rows.extend(dict(batch_id=bid, **r) for r in result["top_records"])
             q3_rows.extend(dict(batch_id=bid, **r) for r in result["q3_records"])
 
-        # Whole-run Q1/Q3 aggregate from batch outputs. For Q2, re-aggregate all
-        # parsed records in Hadoop so distinct hosts are deduplicated globally.
-        q1_global = defaultdict(lambda: [0, 0])
-        for r in q1_rows:
-            a=q1_global[(r["log_date"],r["status_code"])]; a[0]+=r["request_count"]; a[1]+=r["total_bytes"]
-        q1_rows += [dict(batch_id=None,log_date=k[0],status_code=k[1],request_count=v[0],total_bytes=v[1]) for k,v in sorted(q1_global.items())]
-        q3_global = defaultdict(lambda: [0,0,set()])
-        for r in parsed_all:
-            if r["valid"]:
-                a=q3_global[(r["log_date"],r["log_hour"])]
-                a[1]+=1
-                if 400 <= r["status_code"] <= 599:
-                    a[0]+=1; a[2].add(r["host"])
-        q3_rows += [dict(batch_id=None,log_date=k[0],log_hour=k[1],error_request_count=v[0],total_request_count=v[1],error_rate=v[0]/v[1],distinct_error_hosts=len(v[2])) for k,v in sorted(q3_global.items())]
-        global_top=[]
+        # Whole run: Hadoop jobs over every batch's parsed records (never a merge
+        # of per-batch results, which would double-count distinct hosts).
+        global_top = []
         if parsed_all:
-            merged=work / "all-parsed.jsonl"
+            merged = work / "all-parsed.jsonl"
             write_jsonl(merged, parsed_all)
-            agg=work / "global-q2"; run_q2(merged, agg)
-            global_top=run_top20(agg, work / "global-top20")
+            q1_rows += [dict(batch_id=None, **r) for r in sorted(
+                run_q1(merged, work / "global-q1"), key=lambda r: (r["log_date"], r["status_code"]))]
+            q3_rows += [dict(batch_id=None, **r) for r in sorted(
+                run_q3(merged, work / "global-q3"), key=lambda r: (r["log_date"], r["log_hour"]))]
+            run_q2(merged, work / "global-q2")
+            global_top = run_top20(work / "global-q2", work / "global-top20")
         q2_rows += [dict(batch_id=None, **r) for r in global_top]
+        RUNNER.cleanup()
         timings.append({"phase_name":"processing","duration_seconds":time.perf_counter()-process_start})
         outputs={"batches.jsonl":batch_rows,"daily_traffic.jsonl":q1_rows,"top_resources.jsonl":q2_rows,
                  "hourly_errors.jsonl":q3_rows,"malformed_samples.jsonl":samples}
@@ -517,7 +564,9 @@ def main():
         print(f"MapReduce completed: {len(batch_rows)} batches, {sum(x['record_count'] for x in batch_rows)} records; outputs: {out}")
 
     except Exception as exc:
-        print(f"MapReduce adapter initialization failed: {exc}", file=sys.stderr)
+        if RUNNER is not None and RUNNER.started:
+            print(f"MapReduce HDFS work path left for diagnosis: {RUNNER.root}", file=sys.stderr)
+        print(f"MapReduce adapter failed: {exc}", file=sys.stderr)
         traceback.print_exc(file=sys.stderr)
         return 1
     return 0

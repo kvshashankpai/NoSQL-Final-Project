@@ -35,8 +35,8 @@ The adapter calls the shared `write_staged_batches` function, which writes `reco
 
 1. `controller/main.py` selects the pipeline and batch size, creates a run ID and a fresh output directory, and records the `RUNNING` database row for persisted runs.
 2. `pipelines/mapreduce/adapter.py` stages the ordered inputs into batches.
-3. For each batch, the adapter runs the Java parser and the Q1 daily traffic, Q2 resource aggregation, and Q3 hourly error jobs through `hadoop jar` in local mode.
-4. The adapter assembles batch and whole-run rows. Global Q2 is aggregated again across all parsed records before ranking, so distinct hosts are deduplicated across batches. The whole-run Q1 and Q3 rows are assembled by the adapter from the batch/parser results.
+3. For each batch, the adapter runs the Java parser, the Q1 daily traffic, Q2 resource aggregation and Q3 hourly error jobs, and the TopResources job that selects that batch's top 20, through `hadoop jar`. The execution mode follows the shared `pipelines.hadoop_execution_mode` setting (`HADOOP_EXECUTION_MODE` overrides it): `local` passes LocalJobRunner options to the drivers, and `yarn` runs each job as a YARN application with its data in HDFS.
+4. For the whole run, the Q1, Q2 (with TopResources) and Q3 jobs run again over every batch's parsed records, so whole-run results, including distinct hosts, are never merged from per-batch results. Python only reads the job outputs and writes the shared JSONL files.
 5. The adapter writes the common JSONL files. The controller validates their schemas and consistency before it loads any results.
 6. With database loading enabled, the controller stores batches, malformed samples, phase timings, Q1–Q3 rows, and run metadata in PostgreSQL. Result rows are loaded transactionally, and the run is marked `COMPLETED` after the results commit.
 
