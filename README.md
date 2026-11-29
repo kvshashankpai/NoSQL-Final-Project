@@ -112,6 +112,16 @@ psql -h localhost -p 5433 -U etl -d nosql_final_project -v ON_ERROR_STOP=1 -f da
 
 Each run uses a fresh output directory; normal runs validate first and then load their results to PostgreSQL.
 
+### Browser interface
+
+With the schema applied and PostgreSQL and the selected engine configured, launch Streamlit from the repository root in the same environment as the pipeline. For a Hadoop installation inside WSL, launch Streamlit inside WSL as well.
+
+```bash
+python3 -m streamlit run frontend/app.py
+```
+
+Select a pipeline, dataset and batch size. **Query fixture** with **Fixture size** runs a small example. The execution trace shows measured stages and stops the clock when the PostgreSQL results transaction commits. The charts and tables appear after the controller publishes the run as complete. Choose a query and switch between whole-run and batch results, or open an earlier completed run. For browser-launched runs, trace events and logs are stored in the same run directory as the adapter output.
+
 ### Adapter command-line contract
 
 Each adapter must accept:

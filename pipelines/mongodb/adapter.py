@@ -22,6 +22,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from etl_common.config import default_batch_size, default_input_files, load_config, load_dotenv, repo_path
 from etl_common.staging import iter_records
+from etl_common.progress import Progress
 
 INSERT_CHUNK = 5000
 TOP_N = 20
@@ -166,40 +167,45 @@ def main():
         parsed=db[f"parsed_{suffix}"]; created.append(parsed.name)
         parsed.create_index("batch_id"); parsed.create_index("record_number")
         phase=defaultdict(float)
+        progress = Progress.from_env()
         batch_rows=[]; samples=[]; daily=[]; top=[]; hourly=[]
 
         # One logical batch at a time: load its raw lines, parse them in MongoDB,
         # then run Q1-Q3 for that batch. INSERT_CHUNK only limits insert_many size.
         for batch_id, records in groupby(iter_records(inputs,batch_size), key=lambda r: r.batch_id):
             started=time.perf_counter()
-            raw=db[f"raw_{suffix}_{batch_id}"]; created.append(raw.name)
-            count=0; docs=[]
-            for rec in records:
-                count+=1
-                docs.append({"record_number":rec.record_number,"batch_id":rec.batch_id,"source_file":rec.source_file,"raw_line":rec.text})
-                if len(docs)>=INSERT_CHUNK: raw.insert_many(docs,ordered=False); docs=[]
-            if docs: raw.insert_many(docs,ordered=False)
+            with progress.stage("read", "Read input and insert raw documents", batch_id=batch_id):
+                raw=db[f"raw_{suffix}_{batch_id}"]; created.append(raw.name)
+                count=0; docs=[]
+                for rec in records:
+                    count+=1
+                    docs.append({"record_number":rec.record_number,"batch_id":rec.batch_id,"source_file":rec.source_file,"raw_line":rec.text})
+                    if len(docs)>=INSERT_CHUNK: raw.insert_many(docs,ordered=False); docs=[]
+                if docs: raw.insert_many(docs,ordered=False)
             phase["ingest"]+=time.perf_counter()-started
 
             started=time.perf_counter()
-            raw.aggregate(PARSE_STAGES+[{"$merge":{"into":parsed.name,"on":"_id","whenMatched":"replace","whenNotMatched":"insert"}}],
-                          allowDiskUse=True)
-            raw.drop(); created.remove(raw.name)
+            with progress.stage("parse", "Parse documents with MongoDB", batch_id=batch_id):
+                raw.aggregate(PARSE_STAGES+[{"$merge":{"into":parsed.name,"on":"_id","whenMatched":"replace","whenNotMatched":"insert"}}],
+                              allowDiskUse=True)
+                raw.drop(); created.remove(raw.name)
             phase["parse"]+=time.perf_counter()-started
 
             started=time.perf_counter()
-            malformed=parsed.count_documents({"batch_id":batch_id,"parsed.valid":False})
-            batch_rows.append({"batch_id":batch_id,"record_count":count,"malformed_count":malformed})
-            if malformed and len(samples)<SAMPLE_LIMIT:
-                for r in parsed.find({"batch_id":batch_id,"parsed.valid":False},{"_id":0}).sort("record_number",1).limit(SAMPLE_LIMIT-len(samples)):
-                    samples.append({"source_file":r["source_file"],"record_number":r["record_number"],"batch_id":r["batch_id"],
-                                    "reason":r["parsed"]["reason"],"raw_line":r["raw_line"]})
-            d,t,h=query_scope(parsed,batch_id); daily+=d; top+=t; hourly+=h
+            with progress.stage("aggregate", "Calculate Q1, Q2 and Q3", batch_id=batch_id):
+                malformed=parsed.count_documents({"batch_id":batch_id,"parsed.valid":False})
+                batch_rows.append({"batch_id":batch_id,"record_count":count,"malformed_count":malformed})
+                if malformed and len(samples)<SAMPLE_LIMIT:
+                    for r in parsed.find({"batch_id":batch_id,"parsed.valid":False},{"_id":0}).sort("record_number",1).limit(SAMPLE_LIMIT-len(samples)):
+                        samples.append({"source_file":r["source_file"],"record_number":r["record_number"],"batch_id":r["batch_id"],
+                                        "reason":r["parsed"]["reason"],"raw_line":r["raw_line"]})
+                d,t,h=query_scope(parsed,batch_id); daily+=d; top+=t; hourly+=h
             phase["aggregation"]+=time.perf_counter()-started
 
         # Whole run: recomputed from every parsed record, never merged from batch results.
         started=time.perf_counter()
-        d,t,h=query_scope(parsed,None); daily+=d; top+=t; hourly+=h
+        with progress.stage("aggregate", "Calculate whole-run Q1, Q2 and Q3"):
+            d,t,h=query_scope(parsed,None); daily+=d; top+=t; hourly+=h
         phase["aggregation"]+=time.perf_counter()-started
 
         outputs={"batches.jsonl":batch_rows,"daily_traffic.jsonl":daily,"top_resources.jsonl":top,
@@ -211,8 +217,9 @@ def main():
                 p=r["parsed"]; row={k:r[k] for k in ("record_number","batch_id","source_file")}
                 row.update({"valid":p["valid"],"reason":p["reason"]}); row.update({k:p.get(k) for k in fields}); rows.append(row)
             outputs["parsed_records.jsonl"]=rows
-        for name,rows in outputs.items(): write_jsonl(out/name,rows)
-        write_jsonl(out/"phase_timings.jsonl",[{"phase_name":k,"duration_seconds":v} for k,v in phase.items()])
+        with progress.stage("export", "Write query results and run statistics"):
+            for name,rows in outputs.items(): write_jsonl(out/name,rows)
+            write_jsonl(out/"phase_timings.jsonl",[{"phase_name":k,"duration_seconds":v} for k,v in phase.items()])
         print(f"MongoDB completed: {len(batch_rows)} batches, {sum(b['record_count'] for b in batch_rows)} records; outputs: {out}")
     except Exception as exc:
         print(f"MongoDB adapter failed: {exc}",file=sys.stderr); traceback.print_exc(file=sys.stderr); return 1

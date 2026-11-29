@@ -36,6 +36,7 @@ from etl_common.config import (
 )
 
 from etl_common.staging import write_staged_batches
+from etl_common.progress import Progress
 
 
 def engine_info():
@@ -419,17 +420,16 @@ def process_batch(batch_id, staged_input, work_dir, batch_size):
     q2_dir = work_dir / "q2"
     q3_dir = work_dir / "q3"
 
-    parsed_records = run_parser(
-        staged_input,
-        parser_dir,
-        batch_size,
-    )
-
-    q1_records = run_q1(parser_dir, q1_dir)
-    q2_records = run_q2(parser_dir, q2_dir)
-    q3_records = run_q3(parser_dir, q3_dir)
-    # Per-batch top N is selected by the TopResources job, not in Python.
-    top_records = run_top20(q2_dir, work_dir / "top20")
+    progress = Progress.from_env()
+    with progress.stage("parse", "Parse and validate records", batch_id=batch_id):
+        parsed_records = run_parser(staged_input, parser_dir, batch_size)
+    with progress.stage("aggregate", "Q1 daily traffic", batch_id=batch_id):
+        q1_records = run_q1(parser_dir, q1_dir)
+    with progress.stage("aggregate", "Q2 top resources", batch_id=batch_id):
+        q2_records = run_q2(parser_dir, q2_dir)
+        top_records = run_top20(q2_dir, work_dir / "top20")
+    with progress.stage("aggregate", "Q3 hourly errors", batch_id=batch_id):
+        q3_records = run_q3(parser_dir, q3_dir)
 
     return {
         "batch_id": batch_id,
@@ -503,7 +503,9 @@ def main():
         staging = work / "staging"
         timings = []
         started = time.perf_counter()
-        batch_meta = stage_inputs(inputs, runtime["batch_size"], staging)
+        progress = Progress.from_env()
+        with progress.stage("read", "Read input files and stage batches"):
+            batch_meta = stage_inputs(inputs, runtime["batch_size"], staging)
         timings.append({"phase_name": "staging", "duration_seconds": time.perf_counter() - started})
         q1_rows, q2_rows, q3_rows, parsed_all = [], [], [], []
         batch_rows, samples = [], []
@@ -547,20 +549,22 @@ def main():
         if parsed_all:
             merged = work / "all-parsed.jsonl"
             write_jsonl(merged, parsed_all)
-            q1_rows += [dict(batch_id=None, **r) for r in sorted(
-                run_q1(merged, work / "global-q1"), key=lambda r: (r["log_date"], r["status_code"]))]
-            q3_rows += [dict(batch_id=None, **r) for r in sorted(
-                run_q3(merged, work / "global-q3"), key=lambda r: (r["log_date"], r["log_hour"]))]
-            run_q2(merged, work / "global-q2")
-            global_top = run_top20(work / "global-q2", work / "global-top20")
+            with progress.stage("aggregate", "Run whole-dataset Hadoop queries"):
+                q1_rows += [dict(batch_id=None, **r) for r in sorted(
+                    run_q1(merged, work / "global-q1"), key=lambda r: (r["log_date"], r["status_code"]))]
+                q3_rows += [dict(batch_id=None, **r) for r in sorted(
+                    run_q3(merged, work / "global-q3"), key=lambda r: (r["log_date"], r["log_hour"]))]
+                run_q2(merged, work / "global-q2")
+                global_top = run_top20(work / "global-q2", work / "global-top20")
         q2_rows += [dict(batch_id=None, **r) for r in global_top]
         RUNNER.cleanup()
         timings.append({"phase_name":"processing","duration_seconds":time.perf_counter()-process_start})
         outputs={"batches.jsonl":batch_rows,"daily_traffic.jsonl":q1_rows,"top_resources.jsonl":q2_rows,
                  "hourly_errors.jsonl":q3_rows,"malformed_samples.jsonl":samples}
         if args.debug_parsed: outputs["parsed_records.jsonl"] = parsed_all
-        for name, rows in outputs.items(): write_jsonl(out / name, rows)
-        write_jsonl(out / "phase_timings.jsonl", timings)
+        with progress.stage("export", "Write query results and run statistics"):
+            for name, rows in outputs.items(): write_jsonl(out / name, rows)
+            write_jsonl(out / "phase_timings.jsonl", timings)
         print(f"MapReduce completed: {len(batch_rows)} batches, {sum(x['record_count'] for x in batch_rows)} records; outputs: {out}")
 
     except Exception as exc:

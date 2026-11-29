@@ -34,6 +34,7 @@ from controller.adapters import StartError, canonical_name, launcher  # noqa: E4
 from controller.validation import validate_output  # noqa: E402
 from etl_common.config import (REPO_ROOT, default_batch_size, default_input_files,  # noqa: E402
                                load_config, load_dotenv, repo_path)
+from etl_common.progress import PROGRESS_ENV, Progress  # noqa: E402
 from scripts.verify_inputs import build_record, check_current, load_latest, write_record  # noqa: E402
 
 BATCH_CHOICES = (100_000, 500_000, 1_000_000)
@@ -96,7 +97,7 @@ def engine_info(command):
 
 # ---------------------------------------------------------------- database
 
-def _db_connect():
+def _db_connect(**options):
     try:
         import psycopg
     except ImportError as e:
@@ -106,6 +107,7 @@ def _db_connect():
             host=os.getenv("PGHOST", "localhost"), port=os.getenv("PGPORT", "5432"),
             user=os.getenv("PGUSER", "etl"), password=os.getenv("PGPASSWORD", ""),
             dbname=os.getenv("PGDATABASE", "nosql_final_project"), autocommit=True,
+            **options,
         )
     except Exception as e:
         raise RuntimeError(f"Could not connect to PostgreSQL: {e}. Check .env and start the database.") from e
@@ -282,7 +284,8 @@ def list_runs(conn):
 # ---------------------------------------------------------------- one run
 
 def execute(pipeline, batch_size, inputs=None, output_dir=None, no_db=False, debug_parsed=False,
-            full=False):
+            full=False, *, run_id=None, progress=None):
+    progress = progress or Progress()
     config = load_config()
     pipeline = canonical_name(pipeline)
     inputs = [repo_path(p).resolve() for p in (inputs or default_input_files(config))]
@@ -291,15 +294,16 @@ def execute(pipeline, batch_size, inputs=None, output_dir=None, no_db=False, deb
     for path in inputs:
         if not path.is_file():
             raise FileNotFoundError(f"Input file not found: {path}")
-    run_id = uuid.uuid4()
+    run_id = run_id or uuid.uuid4()
     directory = RUNS / str(run_id)
     out = Path(output_dir).resolve() if output_dir else directory / "output"
     if out.exists():
         raise FileExistsError(f"Run output already exists: {out}")
     command = launcher(pipeline)
     # Untimed preparation: engine check and input verification.
-    engine = engine_info(command)
-    verification = None if no_db else verified_inputs(inputs, config["dataset"]["encoding"])
+    with progress.stage("prepare", "Check the engine and verify inputs"):
+        engine = engine_info(command)
+        verification = None if no_db else verified_inputs(inputs, config["dataset"]["encoding"])
     command += ["--batch-size", str(batch_size), "--output-dir", str(out)]
     for p in inputs:
         command += ["--input", str(p)]
@@ -308,6 +312,9 @@ def execute(pipeline, batch_size, inputs=None, output_dir=None, no_db=False, deb
     directory.mkdir(parents=True, exist_ok=True)
     out.parent.mkdir(parents=True, exist_ok=True)
     log_path = directory / "adapter.log"
+    env = os.environ.copy()
+    if progress.path is not None:
+        env[PROGRESS_ENV] = str(progress.path.resolve())
 
     conn = None if no_db else _db_connect()
     try:
@@ -318,6 +325,7 @@ def execute(pipeline, batch_size, inputs=None, output_dir=None, no_db=False, deb
               f"batch size {batch_size:,})\nAdapter log: {log_path}", flush=True)
         started_at = datetime.now(timezone.utc)
         start = perf_counter()
+        progress.emit("clock_start", at=start)
         try:
             if conn is not None:
                 environment = {"platform": platform.platform(), "architecture": platform.machine(),
@@ -329,30 +337,39 @@ def execute(pipeline, batch_size, inputs=None, output_dir=None, no_db=False, deb
                        VALUES (%s, %s, %s, 'RUNNING', %s, %s, %s, %s)""",
                     (run_id, pipeline, batch_size, started_at, Jsonb(verification["files"]),
                      Jsonb(engine), Jsonb(environment)))
-            with log_path.open("wb") as log:
-                adapter = subprocess.run(command, cwd=REPO_ROOT, stdout=log, stderr=subprocess.STDOUT)
-            if adapter.returncode != 0:
-                tail = log_path.read_bytes()[-2000:].decode("utf-8", "replace")
-                raise RuntimeError(f"{pipeline} adapter exited with {adapter.returncode}:\n{tail}")
-            check = validate_output(out, batch_size, require_parsed=debug_parsed)
-            if not check.ok:
-                raise RuntimeError("Output validation failed:\n" + "\n".join(check.errors[:30]))
+            with progress.stage("engine", f"Run {pipeline} adapter"):
+                with log_path.open("wb") as log:
+                    adapter = subprocess.run(command, cwd=REPO_ROOT, stdout=log, stderr=subprocess.STDOUT, env=env)
+                if adapter.returncode != 0:
+                    tail = log_path.read_bytes()[-2000:].decode("utf-8", "replace")
+                    raise RuntimeError(f"{pipeline} adapter exited with {adapter.returncode}:\n{tail}")
+            with progress.stage("validate", "Validate output rows and counts"):
+                check = validate_output(out, batch_size, require_parsed=debug_parsed)
+                if not check.ok:
+                    raise RuntimeError("Output validation failed:\n" + "\n".join(check.errors[:30]))
+                if conn is not None:
+                    problems = check_current(verification, inputs)
+                    if problems:
+                        raise ValueError("Inputs changed during the run:\n" + "\n".join(problems))
             if conn is None:
-                elapsed = perf_counter() - start
+                end = perf_counter()
+                elapsed = end - start
+                progress.emit("clock_stop", at=end)
                 avg = check.totals["average_batch_size"]
                 print(f"SUCCESS (database not loaded): {pipeline}; {check.totals['total_records']:,} records; "
                       f"{check.totals['total_batches']} batches; {check.totals['malformed_count']} malformed; "
                       f"average batch {avg if avg is None else f'{avg:,.2f}'}; {elapsed:.1f} s "
                       f"(excludes the PostgreSQL load; do not use for runtime comparisons)\nOutput: {out}")
                 return 0
-            problems = check_current(verification, inputs)
-            if problems:
-                raise ValueError("Inputs changed during the run:\n" + "\n".join(problems))
-            store_results(conn, run_id, pipeline, started_at, check)
-            elapsed = perf_counter() - start
+            with progress.stage("commit", "Write results and commit in PostgreSQL"):
+                store_results(conn, run_id, pipeline, started_at, check)
+                end = perf_counter()
+                elapsed = end - start
+                progress.emit("clock_stop", at=end)
             completed_at = datetime.now(timezone.utc)
-            write_completion(directory, run_id, elapsed, completed_at)
-            publish(conn, run_id, elapsed, completed_at)
+            with progress.stage("publish", "Save elapsed time and completion status"):
+                write_completion(directory, run_id, elapsed, completed_at)
+                publish(conn, run_id, elapsed, completed_at)
         except (Exception, KeyboardInterrupt) as error:
             if conn is not None and not conn.closed:
                 try:
@@ -383,11 +400,14 @@ def main(argv=None):
                     help="Run and validate without PostgreSQL (development only; not a benchmark)")
     ap.add_argument("--debug-parsed", action="store_true", help="Ask the adapter to write parsed_records.jsonl")
     ap.add_argument("--full", action="store_true", help="Print every whole-run result row as JSON")
+    ap.add_argument("--run-id", type=uuid.UUID, help="UUID supplied by a caller following the run")
+    ap.add_argument("--progress-file", type=Path, help="Append timestamped execution events to this file")
     stored = ap.add_mutually_exclusive_group()
     stored.add_argument("--list", action="store_true", help="List stored runs")
     stored.add_argument("--report", type=uuid.UUID, metavar="RUN_ID", help="Show a completed run")
     stored.add_argument("--recover", type=uuid.UUID, metavar="RUN_ID", help="Resolve a run left RUNNING")
     args = ap.parse_args(argv)
+    progress = Progress(args.progress_file)
     try:
         if args.list or args.report or args.recover:
             conn = _db_connect()
@@ -407,11 +427,16 @@ def main(argv=None):
             pipeline, batch = _interactive(config)
         elif batch is None:
             batch = default_batch_size(config)
-        return execute(pipeline, batch, args.input, args.output_dir, args.no_db, args.debug_parsed, args.full)
+        result = execute(pipeline, batch, args.input, args.output_dir, args.no_db, args.debug_parsed, args.full,
+                         run_id=args.run_id, progress=progress)
+        progress.emit("completed")
+        return result
     except (ValueError, StartError, FileNotFoundError, FileExistsError) as exc:
+        progress.emit("failed", detail=str(exc))
         print(f"Cannot start run: {exc}", file=sys.stderr)
         return 2
     except Exception as exc:
+        progress.emit("failed", detail=str(exc))
         print(f"FAILED: {exc}", file=sys.stderr)
         return 1
 

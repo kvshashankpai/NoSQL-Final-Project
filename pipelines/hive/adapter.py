@@ -32,6 +32,7 @@ from etl_common.config import (  # noqa: E402
     repo_path,
 )
 from etl_common.staging import write_staged_batches  # noqa: E402
+from etl_common.progress import Progress  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 HQL_DIR = HERE / "hql"
@@ -273,11 +274,13 @@ def run_adapter(inputs, batch_size, output_dir, debug_parsed):
     staging_dir = work / "staging"
     out_names = REQUIRED_FILES + (["parsed_records.jsonl"] if debug_parsed else [])
     timings = []
+    progress = Progress.from_env()
 
     try:
         t0 = time.perf_counter()
-        prepared_inputs = _prepare_inputs(inputs, work)
-        batch_meta = write_staged_batches(prepared_inputs, batch_size, staging_dir)
+        with progress.stage("read", "Read input files and stage batches"):
+            prepared_inputs = _prepare_inputs(inputs, work)
+            batch_meta = write_staged_batches(prepared_inputs, batch_size, staging_dir)
         timings.append({"phase_name": "staging", "duration_seconds": time.perf_counter() - t0})
 
         staged_out = work / "staged_out"
@@ -288,38 +291,39 @@ def run_adapter(inputs, batch_size, output_dir, debug_parsed):
                 (staged_out / name).write_text("", encoding="utf-8", newline="\n")
         else:
             t_setup = time.perf_counter()
-            base_env = _tool_env()
-            mode, _ = _detect_execution_mode(base_env)
-            local_mode = mode == "local"
-            beeline = _executable("HIVE_HOME", "beeline", DEFAULT_HIVE_HOME)
-            schematool = _executable("HIVE_HOME", "schematool", DEFAULT_HIVE_HOME)
-            hdfs = _executable("HADOOP_HOME", "hdfs") if not local_mode else None
+            with progress.stage("hive_setup", "Configure Hive and prepare its metastore"):
+                base_env = _tool_env()
+                mode, _ = _detect_execution_mode(base_env)
+                local_mode = mode == "local"
+                beeline = _executable("HIVE_HOME", "beeline", DEFAULT_HIVE_HOME)
+                schematool = _executable("HIVE_HOME", "schematool", DEFAULT_HIVE_HOME)
+                hdfs = _executable("HADOOP_HOME", "hdfs") if not local_mode else None
 
-            conf_dir = work / "conf"
-            log_path = work / "engine.log"
-            hive_local_root = work / "hive_tables"
-            hive_local_root.mkdir()
-            hdfs_root = f"/tmp/nosql-hive-{uuid4().hex}"
-            table_root_uri = f"file://{hive_local_root}" if local_mode else hdfs_root
-            warehouse_uri = f"{table_root_uri}/warehouse"
+                conf_dir = work / "conf"
+                log_path = work / "engine.log"
+                hive_local_root = work / "hive_tables"
+                hive_local_root.mkdir()
+                hdfs_root = f"/tmp/nosql-hive-{uuid4().hex}"
+                table_root_uri = f"file://{hive_local_root}" if local_mode else hdfs_root
+                warehouse_uri = f"{table_root_uri}/warehouse"
 
-            _write_hive_site(conf_dir, work, warehouse_uri, local_mode)
-            hive_env = _tool_env(extra_conf_dir=conf_dir)
+                _write_hive_site(conf_dir, work, warehouse_uri, local_mode)
+                hive_env = _tool_env(extra_conf_dir=conf_dir)
 
-            if not local_mode:
-                _run_logged([hdfs, "dfs", "-mkdir", "-p", f"{hdfs_root}/staging"], work, hive_env, log_path)
-                for batch_id, _ in batch_meta:
-                    local_batch = staging_dir / f"batch_id={batch_id}"
-                    _run_logged(
-                        [hdfs, "dfs", "-put", str(local_batch), f"{hdfs_root}/staging/"],
-                        work,
-                        hive_env,
-                        log_path,
-                    )
+                if not local_mode:
+                    _run_logged([hdfs, "dfs", "-mkdir", "-p", f"{hdfs_root}/staging"], work, hive_env, log_path)
+                    for batch_id, _ in batch_meta:
+                        local_batch = staging_dir / f"batch_id={batch_id}"
+                        _run_logged(
+                            [hdfs, "dfs", "-put", str(local_batch), f"{hdfs_root}/staging/"],
+                            work,
+                            hive_env,
+                            log_path,
+                        )
 
-            jdbc_url = os.environ.get("HIVE_JDBC_URL", "jdbc:hive2://")
-            if not os.environ.get("HIVE_JDBC_URL"):
-                _run_logged([schematool, "-dbType", "derby", "-initSchema"], work, hive_env, log_path)
+                jdbc_url = os.environ.get("HIVE_JDBC_URL", "jdbc:hive2://")
+                if not os.environ.get("HIVE_JDBC_URL"):
+                    _run_logged([schematool, "-dbType", "derby", "-initSchema"], work, hive_env, log_path)
             timings.append({"phase_name": "hive_setup", "duration_seconds": time.perf_counter() - t_setup})
 
             hive_db = f"nosql_hive_{uuid4().hex[:12]}"
@@ -376,62 +380,64 @@ def run_adapter(inputs, batch_size, output_dir, debug_parsed):
                 if pwd is not None:
                     beeline_cmd += ["-p", pwd]
             beeline_cmd += ["-f", str(run_hql)]
-            _run_logged(beeline_cmd, work, hive_env, log_path)
+            with progress.stage("hive_etl", "Parse logs and calculate Q1, Q2 and Q3 in Hive"):
+                _run_logged(beeline_cmd, work, hive_env, log_path)
             timings.append({"phase_name": "hive_etl", "duration_seconds": time.perf_counter() - t_etl})
 
             t_export = time.perf_counter()
-            download_root = hive_local_root
-            if not local_mode:
-                download_root = work / "hdfs_out"
-                download_root.mkdir()
-                for sub in ("out_batches", "out_q1", "out_q2", "out_q3", "out_malformed") + (
-                    ("out_parsed",) if debug_parsed else ()
-                ):
+            with progress.stage("export", "Collect and export Hive results"):
+                download_root = hive_local_root
+                if not local_mode:
+                    download_root = work / "hdfs_out"
+                    download_root.mkdir()
+                    for sub in ("out_batches", "out_q1", "out_q2", "out_q3", "out_malformed") + (
+                        ("out_parsed",) if debug_parsed else ()
+                    ):
+                        _run_logged(
+                            [hdfs, "dfs", "-get", f"{hdfs_root}/{sub}", str(download_root / sub)],
+                            work,
+                            hive_env,
+                            log_path,
+                        )
+
+                batch_rows = sorted(
+                    _collect_part_rows(download_root / "out_batches"),
+                    key=lambda r: r["batch_id"],
+                )
+                expected_batches = {b: c for b, c in batch_meta}
+                got_batches = {r["batch_id"]: r["record_count"] for r in batch_rows}
+                if got_batches != expected_batches:
+                    raise RuntimeError(
+                        f"Hive batch counts {got_batches} do not match staged counts {expected_batches}"
+                    )
+
+                q1_rows = _collect_part_rows(download_root / "out_q1")
+                q2_rows = _collect_part_rows(download_root / "out_q2")
+                q3_rows = _collect_part_rows(download_root / "out_q3")
+                malformed_rows = sorted(
+                    _collect_part_rows(download_root / "out_malformed"),
+                    key=lambda r: r["record_number"],
+                )
+
+                _write_jsonl(staged_out / "batches.jsonl", batch_rows)
+                _write_jsonl(staged_out / "daily_traffic.jsonl", q1_rows)
+                _write_jsonl(staged_out / "top_resources.jsonl", q2_rows)
+                _write_jsonl(staged_out / "hourly_errors.jsonl", q3_rows)
+                _write_jsonl(staged_out / "malformed_samples.jsonl", malformed_rows)
+                if debug_parsed:
+                    parsed_rows = sorted(
+                        _collect_part_rows(download_root / "out_parsed"),
+                        key=lambda r: r["record_number"],
+                    )
+                    _write_jsonl(staged_out / "parsed_records.jsonl", parsed_rows)
+
+                if not local_mode:
                     _run_logged(
-                        [hdfs, "dfs", "-get", f"{hdfs_root}/{sub}", str(download_root / sub)],
+                        [hdfs, "dfs", "-rm", "-r", "-skipTrash", hdfs_root],
                         work,
                         hive_env,
                         log_path,
                     )
-
-            batch_rows = sorted(
-                _collect_part_rows(download_root / "out_batches"),
-                key=lambda r: r["batch_id"],
-            )
-            expected_batches = {b: c for b, c in batch_meta}
-            got_batches = {r["batch_id"]: r["record_count"] for r in batch_rows}
-            if got_batches != expected_batches:
-                raise RuntimeError(
-                    f"Hive batch counts {got_batches} do not match staged counts {expected_batches}"
-                )
-
-            q1_rows = _collect_part_rows(download_root / "out_q1")
-            q2_rows = _collect_part_rows(download_root / "out_q2")
-            q3_rows = _collect_part_rows(download_root / "out_q3")
-            malformed_rows = sorted(
-                _collect_part_rows(download_root / "out_malformed"),
-                key=lambda r: r["record_number"],
-            )
-
-            _write_jsonl(staged_out / "batches.jsonl", batch_rows)
-            _write_jsonl(staged_out / "daily_traffic.jsonl", q1_rows)
-            _write_jsonl(staged_out / "top_resources.jsonl", q2_rows)
-            _write_jsonl(staged_out / "hourly_errors.jsonl", q3_rows)
-            _write_jsonl(staged_out / "malformed_samples.jsonl", malformed_rows)
-            if debug_parsed:
-                parsed_rows = sorted(
-                    _collect_part_rows(download_root / "out_parsed"),
-                    key=lambda r: r["record_number"],
-                )
-                _write_jsonl(staged_out / "parsed_records.jsonl", parsed_rows)
-
-            if not local_mode:
-                _run_logged(
-                    [hdfs, "dfs", "-rm", "-r", "-skipTrash", hdfs_root],
-                    work,
-                    hive_env,
-                    log_path,
-                )
             timings.append({"phase_name": "export", "duration_seconds": time.perf_counter() - t_export})
 
         _write_jsonl(staged_out / "phase_timings.jsonl", timings)

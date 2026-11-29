@@ -20,6 +20,7 @@ from controller.outputs import REQUIRED_FILES, SAMPLE_LIMIT, TOP_N
 from etl_common.config import (default_batch_size, default_input_files, hadoop_execution_mode,
                                load_dotenv, repo_path)
 from etl_common.staging import iter_records, staged_line
+from etl_common.progress import Progress
 
 HERE = Path(__file__).resolve().parent
 QUERIES = {
@@ -200,6 +201,7 @@ def write_queries(streams, result, batch_id):
 def process_batches(job, records, streams, debug, timings):
     """timings collects seconds per phase: staging (write and upload the batch),
     pig (Pig jobs) and collect (download and package the results)."""
+    progress = Progress.from_env()
     staged = job.work / "records.txt"
     clock = perf_counter()
 
@@ -212,17 +214,19 @@ def process_batches(job, records, streams, debug, timings):
     valid_count = 0
     for batch_id, batch in groupby(records, key=lambda record: record.batch_id):
         count = 0
-        with staged.open("w", encoding="utf-8", newline="\n") as stream:
-            for record in batch:
-                stream.write(staged_line(record))
-                count += 1
-        source = f"{job.root}/records.txt"
-        result = f"{job.root}/result-{batch_id}"
-        job.dfs("-put", staged.name, source)
-        staged.unlink()
+        with progress.stage("read", "Read and stage batch", batch_id=batch_id):
+            with staged.open("w", encoding="utf-8", newline="\n") as stream:
+                for record in batch:
+                    stream.write(staged_line(record))
+                    count += 1
+            source = f"{job.root}/records.txt"
+            result = f"{job.root}/result-{batch_id}"
+            job.dfs("-put", staged.name, source)
+            staged.unlink()
         lap("staging")
-        job.run("batch-job.pig", result, INPUT=source, PARSED=f"{job.root}/parsed/{batch_id}",
-                SAMPLE_LIMIT=SAMPLE_LIMIT)
+        with progress.stage("process", "Parse and aggregate batch in Pig", batch_id=batch_id):
+            job.run("batch-job.pig", result, INPUT=source, PARSED=f"{job.root}/parsed/{batch_id}",
+                    SAMPLE_LIMIT=SAMPLE_LIMIT)
         lap("pig")
 
         with TemporaryDirectory(dir=job.work, prefix="parts-") as download:
@@ -246,7 +250,8 @@ def process_batches(job, records, streams, debug, timings):
 
     if valid_count:
         result = f"{job.root}/whole"
-        job.run("whole-job.pig", result, PARSED=f"{job.root}/parsed")
+        with progress.stage("process", "Calculate whole-run Q1, Q2 and Q3 in Pig"):
+            job.run("whole-job.pig", result, PARSED=f"{job.root}/parsed")
         lap("pig")
         with TemporaryDirectory(dir=job.work, prefix="parts-") as download:
             job.dfs("-get", result, download)
