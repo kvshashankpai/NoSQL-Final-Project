@@ -44,7 +44,7 @@
       {
         "name": "Hive",
         "directory": "pipelines/hive",
-        "launcher": null
+        "launcher": ["{python}", "-m", "pipelines.hive.adapter"]
       }
     ],
     "adapter_cli": {
