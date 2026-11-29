@@ -11,9 +11,9 @@ This adapter implements the shared NASA HTTP Web Server Log ETL and analytics wo
 
 ## Prerequisites
 
-- **Java**: OpenJDK 11 (`JAVA_HOME`); tested with Hive 4.0.1 and Hadoop 3.3.6. Hive 4.1 and later need Java 17
+- **Java**: OpenJDK 11 (the project branch's tested Hive setup)
 - **Apache Hadoop**: 3.x (`HADOOP_HOME`, `hadoop`/`hdfs` on `PATH`)
-- **Apache Hive**: 4.x (`HIVE_HOME`, defaults to `/usr/local/hive` if unset; `beeline` and `schematool` on `PATH`)
+- **Apache Hive**: 4.0.1, installed under `.runtime/apache-hive-4.0.1-bin` (ignored by Git)
 - **Python**: 3.11+ with `requirements.txt` installed (`psycopg` for PostgreSQL persistence)
 - **PostgreSQL**: 15+ with `database/schema.sql` applied (optional when running with `--no-db`)
 
@@ -27,11 +27,12 @@ python3 -m pipelines.hive.adapter --engine-info
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `HIVE_HOME` | `/usr/local/hive` | Apache Hive installation directory |
+| `HIVE_HOME` | `<project>/.runtime/apache-hive-4.0.1-bin` | Apache Hive installation directory, set by the shared controller launcher |
 | `HADOOP_HOME` | auto-detected from `PATH` | Apache Hadoop installation directory |
-| `JAVA_HOME` | auto-detected from `PATH` | JDK installation directory |
-| `HADOOP_EXECUTION_MODE` | `pipelines.hadoop_execution_mode` in the config (`yarn`) | Shared with Pig and MapReduce: `local` (local file system, LocalJobRunner) or `yarn` (HDFS and YARN). In `yarn` mode the adapter fails if HDFS is unreachable instead of falling back |
-| `HIVE_EXECUTION_MODE` | unset | Overrides the shared mode for Hive alone (`local`, `yarn`; `hdfs` = `yarn`). Leave unset for benchmarks so all engines run in the same mode |
+| `JAVA_HOME` | OpenJDK 11 | JDK selected by the shared controller launcher for Hive only |
+| `HADOOP_EXECUTION_MODE` | `local` | Hive uses the local filesystem and Hadoop LocalJobRunner; set `yarn` to use HDFS/YARN |
+| `HIVE_EXECUTION_MODE` | unset | Overrides the Hive execution mode (`local`, `yarn`; `hdfs` = `yarn`) |
+| `HIVE_HADOOP_CONF_DIR` | `scripts/hive-hadoop-conf` | Hadoop configuration used by Hive; point this to `$HADOOP_HOME/etc/hadoop` for YARN |
 | `HIVE_JDBC_URL` | `jdbc:hive2://` | Embedded Beeline by default (auto-initializes an isolated Derby metastore per run); set to connect to an external HiveServer2 (each run uses an isolated temporary database `nosql_hive_<id>` and drops it on completion) |
 | `HIVE_USER`, `HIVE_PASSWORD` | unset | Optional credentials for an external HiveServer2 |
 | `HADOOP_HEAPSIZE` | `2048` | JVM max heap in MB for Beeline / embedded HiveServer2 (overrides Hive's 256 MB default) |
@@ -57,7 +58,7 @@ python3 controller/main.py          # with PostgreSQL persistence
 python3 controller/main.py --no-db  # validate outputs without PostgreSQL
 ```
 
-Select **3. Hive** and choose a batch size (`100,000`, `500,000`, `1,000,000`, or custom).
+Select **3. Hive** and choose a batch size (`100,000`, `500,000`, `1,000,000`, or custom). The Hive launcher selects Java 11 and local Hadoop mode for this run without changing settings used by the other adapters.
 
 ### 3. Via the shared controller (CLI)
 

@@ -6,6 +6,7 @@ data/raw/*
 data/processed/*
 !data/processed/.gitkeep
 data/work/
+.runtime/
 
 # Generated run outputs and logs
 results/

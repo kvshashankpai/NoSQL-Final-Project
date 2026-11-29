@@ -122,6 +122,6 @@ FROM (
                 regexp_extract(raw_line, '^([^ \\t]+)[ \\t]+([^ \\t]+)[ \\t]+([^ \\t]+)[ \\t]+\\[([^\\]]*)\\][ \\t]+"([\\s\\S]*)"[ \\t]+([^ \\t]+)(?:[ \\t]+([^ \\t]+))?[ \\t]*\\z', 7) AS g_bytes
             FROM raw_staged
             WHERE batch_id = ${hivevar:BATCH_ID}
-        ) s
-    ) t
-) v;
+        ) AS s
+    ) AS t
+) AS v;

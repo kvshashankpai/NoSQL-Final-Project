@@ -78,6 +78,10 @@ def _tool_env(extra_conf_dir=None):
         env["PATH"] = os.pathsep.join(path_entries + [env.get("PATH", "")])
     if extra_conf_dir is not None:
         env["HIVE_CONF_DIR"] = str(extra_conf_dir)
+        # Keep Beeline history and user-level state inside this run's work dir.
+        run_home = str(extra_conf_dir.parent)
+        env["HOME"] = run_home
+        env["HADOOP_OPTS"] = f'{env.get("HADOOP_OPTS", "").strip()} -Duser.home={run_home}'.strip()
     # Hive 4 defaults HADOOP_HEAPSIZE to 256 MB, which exhausts heap during
     # multi-batch embedded Beeline / LocalJobRunner runs.
     env.setdefault("HADOOP_HEAPSIZE", "2048")
@@ -204,6 +208,7 @@ def _write_hive_site(conf_dir, work_dir, warehouse_uri, local_mode):
         ("datanucleus.schema.autoCreateAll", "true"),
         ("textinputformat.record.delimiter", "__NEWLINE_ENTITY__"),
         ("hive.exec.mode.local.auto", "true" if local_mode else "false"),
+        ("hive.execution.engine", "mr" if local_mode else "tez"),
     ]
     if local_mode:
         props.extend([

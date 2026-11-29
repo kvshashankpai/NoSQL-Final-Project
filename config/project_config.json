@@ -49,7 +49,7 @@
       {
         "name": "Hive",
         "directory": "pipelines/hive",
-        "launcher": ["{python}", "-m", "pipelines.hive.adapter"]
+        "launcher": ["/bin/bash", "scripts/run_hive.sh", "{python}"]
       }
     ],
     "adapter_cli": {
