@@ -15,6 +15,10 @@ logs/
 runs/
 verification/
 
+# Local machine diagnostics and submission deliverables
+/environment_report.txt
+/submission/
+
 # Python
 __pycache__/
 *.py[cod]

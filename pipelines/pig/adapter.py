@@ -119,6 +119,9 @@ class PigJob:
         # unique name so REGISTER ships it to YARN task and commit processes.
         self.jackson_core_for_job = work / "nosql-jackson-core-asl-1.9.13.jar"
         shutil.copyfile(self.jackson_core, self.jackson_core_for_job)
+        # Give this runtime dependency a unique URI for LocalJobRunner and YARN tasks.
+        self.commons_collections_for_job = work / "nosql-commons-collections-3.2.2.jar"
+        shutil.copyfile(self.commons_collections, self.commons_collections_for_job)
         self.root = f"/tmp/nosql-pig-{uuid4().hex}"
         self.log = work / "engine.log"
         local = hadoop_execution_mode() == "local"
@@ -170,7 +173,7 @@ class PigJob:
             "TOP_N": TOP_N,
             "JACKSON_CORE_JAR": self.jackson_core_for_job,
             "JACKSON_MAPPER_JAR": self.jackson_mapper,
-            "COMMONS_COLLECTIONS_JAR": self.commons_collections,
+            "COMMONS_COLLECTIONS_JAR": self.commons_collections_for_job,
             **parameters,
         }
         args = ["-x", self.exec_type, "-logfile", "pig.log"]
