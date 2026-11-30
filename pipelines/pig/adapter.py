@@ -140,10 +140,19 @@ class PigJob:
         (work / "whole-job.pig").write_text(whole + "\n" + queries, encoding="utf-8", newline="\n")
 
     def command(self, *args):
+        env = None
+        if self.exec_type == "local" and args and args[0] == self.pig:
+            # LocalJobRunner executes tasks in the client JVM's classloader.
+            # Pig's REGISTER alone does not expose this runtime jar there.
+            env = os.environ.copy()
+            pig_classpath = env.get("PIG_CLASSPATH", "")
+            env["PIG_CLASSPATH"] = os.pathsep.join(
+                part for part in (str(self.commons_collections), pig_classpath) if part
+            )
         with self.log.open("ab") as log:
             log.write(("\n$ " + repr(args) + "\n").encode("utf-8"))
             log.flush()
-            result = subprocess.run(args, cwd=self.work, stdout=log, stderr=subprocess.STDOUT)
+            result = subprocess.run(args, cwd=self.work, stdout=log, stderr=subprocess.STDOUT, env=env)
         if result.returncode != 0:
             with self.log.open("rb") as log:
                 size = log.seek(0, os.SEEK_END)
