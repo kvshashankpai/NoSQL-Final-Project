@@ -91,7 +91,7 @@ Before the timer starts, the controller checks the engine (`--engine-info`) and 
 
 `--no-db` runs the adapter and validates its output without PostgreSQL. It is for development only: its runtime excludes the result load, so it is not the runtime defined in the brief and must not be used to compare pipelines.
 
-**Execution mode.** Pig, MapReduce and Hive share one setting, `pipelines.hadoop_execution_mode` (`yarn` or `local`), which `HADOOP_EXECUTION_MODE` overrides. Every run stores the mode in `runs.engine_info`. Compare runtimes only between runs in the same mode. MongoDB always runs as a standalone server.
+**Execution mode.** Pig, MapReduce and Hive share one setting, `pipelines.hadoop_execution_mode` (`local` by default, or `yarn`), which `HADOOP_EXECUTION_MODE` overrides. Every run stores the mode in `runs.engine_info`. Compare runtimes only between runs in the same mode. MongoDB always runs as a standalone server.
 
 To execute a fixture through the controller without PostgreSQL:
 

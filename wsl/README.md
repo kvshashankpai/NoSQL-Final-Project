@@ -7,7 +7,7 @@ path; edit it for your machine. All commands run inside WSL from the repository 
 ```bash
 bash wsl/start_services.sh             # HDFS, YARN, JobHistory, MongoDB, PostgreSQL; applies database/schema.sql
 bash wsl/run.sh MapReduce local        # one timed run through controller/main.py, loaded into PostgreSQL
-bash wsl/run.sh Hive yarn 500000       # pipeline, mode (default yarn), batch size (default 1,000,000)
+bash wsl/run.sh Hive yarn 500000       # pipeline, mode (default local), batch size (default 1,000,000)
 bash wsl/runs.sh                       # list stored runs
 bash wsl/runs.sh RUN_ID [--full]       # summary of one run, or every result row
 bash wsl/fixtures.sh MongoDB           # the five test fixtures (local mode by default)

@@ -42,7 +42,7 @@ Copy `.env.example` to `.env` (git-ignored) and edit it. The adapters and tools 
 |---|---|---|
 | `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD` | PostgreSQL loading and reporting | libpq defaults |
 | `PGDATABASE` | PostgreSQL loading and reporting | `nosql_final_project` (from the config) |
-| `HADOOP_EXECUTION_MODE` | Pig, MapReduce and Hive adapters | `pipelines.hadoop_execution_mode` in the config (`yarn`) |
+| `HADOOP_EXECUTION_MODE` | Pig, MapReduce and Hive adapters | `pipelines.hadoop_execution_mode` in the config (`local`) |
 | `HIVE_EXECUTION_MODE` | Hive adapter only (overrides the shared mode; avoid for benchmarks) | unset |
 | `HIVE_HOME` | Hive adapter | `/usr/local/hive`, or found from `beeline` on `PATH` |
 | `MONGO_URI`, `MONGO_DATABASE` | MongoDB adapter | `mongodb://localhost:27017`, `nasa_log_analytics` |
@@ -88,10 +88,10 @@ The three Hadoop-based adapters read one shared setting, `pipelines.hadoop_execu
 
 | Mode | Pig | MapReduce | Hive |
 |---|---|---|---|
-| `yarn` (default) | `pig -x mapreduce`; job data in HDFS | drivers run as YARN applications; job data in HDFS | tables in HDFS; jobs on YARN |
-| `local` | `pig -x local`; local file system | Hadoop LocalJobRunner; local file system | local file system; LocalJobRunner |
+| `yarn` | `pig -x mapreduce`; job data in HDFS | drivers run as YARN applications; job data in HDFS | tables in HDFS; jobs on YARN |
+| `local` (default) | `pig -x local`; local file system | Hadoop LocalJobRunner; local file system | local file system; LocalJobRunner |
 
-In `yarn` mode an adapter fails if HDFS is not reachable; it never falls back to `local` silently. MongoDB always reports `standalone`.
+The project brief does not require YARN, so `local` is the default and all reported results should use it. `yarn` is optional; Hive on YARN uses Tez, which must be installed separately. In `yarn` mode an adapter fails if HDFS is not reachable; it never falls back to `local` silently. MongoDB always reports `standalone`.
 
 Each adapter reports the mode in `--engine-info` (`execution_mode`). Compare runtimes only between runs made in the same mode. In `yarn` mode every Hadoop job pays YARN application startup (tens of seconds on a single node), so the number of jobs per batch dominates the runtime.
 
