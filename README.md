@@ -2,6 +2,12 @@
 
 A comparative ETL project for the NASA HTTP server logs from July and August 1995. Four adapters run the same parsing and analytics workload with Hadoop MapReduce, Apache Pig, Apache Hive, and MongoDB. A shared Python controller validates each run and stores its metadata and query results in PostgreSQL. The Streamlit frontend launches runs and displays their progress, results, and run history.
 
+## Architecture
+
+The figure below shows the end-to-end system flow from the NASA logs and pipeline selection through adapter execution, output validation, PostgreSQL, and the results dashboard. It is extracted from Figure 1 of the Phase 2 final report.
+
+![System architecture: shared controller, four processing adapters, output validation, PostgreSQL, and dashboard](docs/architecture-overview.png)
+
 ## What the project does
 
 For each configured batch size, a selected pipeline parses the logs and calculates:
