@@ -106,3 +106,7 @@ batch_id = floor((record_number - 1) / batch_size) + 1
 Record numbering continues across both input files, and the final partial batch is included. Malformed lines are counted and sampled; they are excluded from Q1–Q3. Full contracts and definitions are in [docs/PARSING_RULES.md](docs/PARSING_RULES.md), [docs/BATCHING_STRATEGY.md](docs/BATCHING_STRATEGY.md), and [docs/COMMON_DATA_MODEL.md](docs/COMMON_DATA_MODEL.md).
 
 Pig, MapReduce, and Hive use the shared `HADOOP_EXECUTION_MODE` setting (`yarn` or `local`). Compare benchmark runs only when they use the same mode. See [docs/EXPERIMENT_DESIGN.md](docs/EXPERIMENT_DESIGN.md) for comparison guidance.
+
+## Demo video
+
+[Watch the project demo on YouTube](https://youtu.be/rVivteV3O6E)
