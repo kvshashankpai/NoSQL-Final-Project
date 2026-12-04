@@ -4,7 +4,7 @@ A comparative ETL project for the NASA HTTP server logs from July and August 199
 
 ## Architecture
 
-The figure below shows the end-to-end system flow from the NASA logs and pipeline selection through adapter execution, output validation, PostgreSQL, and the results dashboard. It is extracted from Figure 1 of the Phase 2 final report.
+The figure below shows the end-to-end system flow from the NASA logs and pipeline selection through adapter execution, output validation, PostgreSQL, and the results dashboard.
 
 ![System architecture: shared controller, four processing adapters, output validation, PostgreSQL, and dashboard](docs/architecture-overview.png)
 
